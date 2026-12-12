@@ -35,6 +35,9 @@ echo "==> libraries (win_amd64 wheels)"
 # pip 가 만든 실행 파일(.exe 런처)은 경로가 고정돼 있어 쓸 수 없으므로 지운다. 필요하면 python -m 으로 실행한다.
 rm -rf "$root/Lib/site-packages/bin"
 
+# 켜질 때 스스로 읽는 파일: 그래프의 한글 글꼴, 표를 읽을 때의 알림, import mc_data (runtime/sitecustomize.py 의 설명)
+cp "$here/sitecustomize.py" "$root/Lib/site-packages/sitecustomize.py"
+
 # DuckDB 확장: encodings (CP949·EUC-KR 등 UTF-8 이 아닌 CSV 를 변환 없이 읽음). 확장은 DuckDB 버전과 정확히 같아야
 # 하므로 requirements.txt 의 버전으로 받는다. 폐쇄망 PC 는 내려받지 못하므로 미리 넣어 둔다 (mc_data.duckdb_connect 가 사용).
 DUCKDB_EXTENSIONS="${DUCKDB_EXTENSIONS:-encodings}"
@@ -61,8 +64,8 @@ if [ -n "$FONT_VERSION" ]; then
   curl -fsSL -o "$root/fonts/LICENSE-Pretendard.txt" "$font_base/LICENSE"
 fi
 
-# 런타임 버전 = 파이썬 버전 + 라이브러리 목록·DuckDB 확장·글꼴의 해시. 설치 스크립트가 이 값으로 새로 풀지 결정한다.
-hash="$( (echo "$PY_VERSION"; echo "duckdb-ext:$DUCKDB_EXTENSIONS font:$FONT_VERSION"; grep -v '^#' "$here/requirements.txt" | tr -d '\r') | "$py" -c 'import sys,hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:12])')"
+# 런타임 버전 = 파이썬 버전 + 라이브러리 목록·sitecustomize.py·DuckDB 확장·글꼴의 해시. 설치 스크립트가 이 값으로 새로 풀지 결정한다.
+hash="$( (echo "$PY_VERSION"; echo "duckdb-ext:$DUCKDB_EXTENSIONS font:$FONT_VERSION"; grep -v '^#' "$here/requirements.txt" | tr -d '\r'; tr -d '\r' < "$here/sitecustomize.py") | "$py" -c 'import sys,hashlib; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest()[:12])')"
 version="py$PY_VERSION-$hash"
 echo "$version" > "$root/multicode-runtime.txt"
 

@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 13:15:19 +0900
+Subject: [PATCH] MoruDesk: a cut CSV tells the model to run a script on it,
+ not to read the next page
+
+---
+ packages/core/src/tool/plugin/read.ts           | 11 ++++++++++-
+ packages/core/test/tool-read-filesystem.test.ts | 10 ++++++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/packages/core/src/tool/plugin/read.ts b/packages/core/src/tool/plugin/read.ts
+index 5d532a62..1d500fe3 100644
+--- a/packages/core/src/tool/plugin/read.ts
++++ b/packages/core/src/tool/plugin/read.ts
+@@ -373,6 +373,10 @@ const tooLarge = (line: ReadToolFileSystem.OversizedLine, next: number | undefin
+   `Line ${line.line} is ${size(line.bytes)}, more than the ${size(ReadToolFileSystem.MAX_READ_BYTES)} one read returns, so it isn't shown.` +
+   (next === undefined ? "" : ` Continue reading with offset: ${next}.`)
+ 
++// MoruDesk: told to continue at the next offset, a small model pages through a table of any length 20 rows at a time and
++// runs out of room before it answers.
++const dataTable = /\.(csv|tsv)$/i
++
+ const mediaKind = (mime: string) => {
+   if (mime === "application/pdf") return "PDF"
+   if (mime.startsWith("audio/")) return "Audio"
+@@ -433,6 +437,11 @@ export const toModelContent = (
+       (pastEnd ? ` (offset ${offset} is past the end; the file has ${total} ${total === 1 ? "line" : "lines"})` : ""),
+   ]
+   lines.forEach((line, index) => content.push(`${start + index}: ${line}`))
+-  if (output.next !== undefined) content.push(`[Output truncated. Continue reading with offset: ${output.next}]`)
++  if (output.next !== undefined)
++    content.push(
++      dataTable.test(path)
++        ? `[Output truncated: more rows follow from line ${output.next}. This is a data file, so do not read it page by page. Write a script that reads the whole file (import mc_data as mc; df = mc.read("${path.replaceAll("\\", "/")}")) and run it with mc-python.]`
++        : `[Output truncated. Continue reading with offset: ${output.next}]`,
++    )
+   return content.join("\n")
+ }
+diff --git a/packages/core/test/tool-read-filesystem.test.ts b/packages/core/test/tool-read-filesystem.test.ts
+index 08c3510c..9de7b2ef 100644
+--- a/packages/core/test/tool-read-filesystem.test.ts
++++ b/packages/core/test/tool-read-filesystem.test.ts
+@@ -380,6 +380,16 @@ describe("ReadToolFileSystem", () => {
+     }),
+   )
+ 
++  // MoruDesk: a small model pages through a whole table when told to continue at the next offset.
++  test("points a cut table at a script instead of the next page", () => {
++    const page = { type: "text", content: "a,b", offset: 1, lineCount: 1, next: 2 } as const
++    const table = ReadTool.toModelContent("C:\\data\\sales.CSV", undefined, page)
++    expect(table).toContain('df = mc.read("C:/data/sales.CSV")')
++    expect(table).not.toContain("Continue reading")
++    expect(ReadTool.toModelContent("notes.txt", undefined, page)).toContain("Continue reading with offset: 2")
++    expect(ReadTool.toModelContent("sales.csv", undefined, { ...page, next: undefined })).toBe("Read file sales.csv, lines 1-1\n1: a,b")
++  })
++
+   test("keeps UTF-8 when the start is UTF-8 but the read cut a character", () => {
+     const bytes = new TextEncoder().encode("서울")
+     expect(ReadToolFileSystem.textEncoding(bytes.subarray(0, 4), false)).toBe("utf-8")

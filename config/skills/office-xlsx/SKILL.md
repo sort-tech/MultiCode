@@ -13,18 +13,17 @@ description: 엑셀(.xlsx) 파일을 읽어 정리·집계하거나, 서식 있�
 
 ## 읽고 요약
 ```python
-import pandas as pd
-df = pd.read_excel("파일.xlsx", sheet_name=None)   # 모든 시트 (CSV 는 pd.read_csv)
-for name, sheet in df.items():
-    print("== 시트:", name, sheet.shape)
-    print(sheet.head(10).to_string())
+import mc_data as mc
+mc.preview("파일.xlsx")   # 모든 시트의 열 이름과 앞 5줄 (CSV, 확장자만 .xls 인 파일도)
 ```
 
 ## 집계해서 새 파일로 저장
 ```python
+import mc_data as mc
 import pandas as pd
 from pathlib import Path
-df = pd.read_excel("파일.xlsx")
+df = mc.drop_total_rows(mc.clean_columns(mc.read("파일.xlsx")))   # 다른 시트: mc.read(경로, sheet="시트명")
+df["금액"] = mc.to_number(df["금액"])
 summary = df.groupby("부서")["금액"].agg(["count", "sum", "mean"]).reset_index()
 Path("generated").mkdir(exist_ok=True)
 with pd.ExcelWriter("generated/집계결과.xlsx") as w:
@@ -35,3 +34,17 @@ with pd.ExcelWriter("generated/집계결과.xlsx") as w:
 ## 서식이 필요한 새 표
 openpyxl 로 머리글 굵게(`Font(bold=True)`), 열 너비(`ws.column_dimensions['A'].width = 20`), 숫자 형식(`cell.number_format = '#,##0'`)을 지정한다.
 원본은 덮어쓰지 말고 `generated/` 에 저장한 뒤 경로와 핵심 숫자를 알려준다.
+
+## 엑셀 안에 차트
+표 하나와 차트면 한 줄로 된다(합계 행은 차트에서 빠진다): `mc.save(summary, "집계결과.xlsx", chart="bar")` — `"line"`, `"pie"` 도 된다.
+시트가 여럿이거나 모양을 직접 정할 때만 openpyxl 로 만든다:
+```python
+from openpyxl import load_workbook
+from openpyxl.chart import BarChart, Reference
+wb = load_workbook("generated/집계결과.xlsx"); ws = wb["집계"]
+n = ws.max_row                      # 맨 아래에 합계 행을 넣었다면 n - 1 (차트 범위에 합계 행을 넣지 않는다)
+chart = BarChart(); chart.title = "부서별 금액"
+chart.add_data(Reference(ws, min_col=3, min_row=1, max_row=n), titles_from_data=True)   # 3번째 열 = sum
+chart.set_categories(Reference(ws, min_col=1, min_row=2, max_row=n))
+ws.add_chart(chart, "F2"); wb.save("generated/집계결과.xlsx")
+```

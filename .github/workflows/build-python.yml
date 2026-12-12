@@ -68,6 +68,17 @@ jobs:
           con = mc.duckdb_connect()
           assert con.sql(f"SELECT SUM(\"{sales}\") FROM {mc.csv_sql(d + r'\a.csv')}").fetchall()[0][0] == 180
           assert mc.chart_style() == 'Pretendard', 'bundled font'
+          # sitecustomize.py: Korean text draws whatever font the script picks, and plain pandas warns about subtotal rows
+          import warnings, io, contextlib, seaborn as sns
+          warnings.filterwarnings('error', message='.*[Gg]lyph.*')
+          for setup in (sns.set_theme, lambda: plt.rcParams.update({'font.family': 'Arial'})):
+              plt.rcdefaults(); setup(); fig, ax = plt.subplots(); ax.set_title(region); fig.savefig(d + r'\b.png')
+          with open(d + r'\c.csv', 'w', encoding='cp949') as f:
+              f.write(f'{region},{sales}\n{seoul},"1,000"\n{busan},"2,000"\n{seoul} \uc18c\uacc4,"1,000"\n')
+          err = io.StringIO()
+          with contextlib.redirect_stderr(err):
+              assert len(pd.read_csv(d + r'\c.csv')) == 3
+          assert 'mc.to_number' in err.getvalue() and 'mc.drop_total_rows' in err.getvalue(), err.getvalue()
           print('ok', sys.version)
           "@, (New-Object Text.UTF8Encoding $false))
           & $mc "$dir\t.py" $dir "$env:GITHUB_WORKSPACE\config\skills\data-analysis"

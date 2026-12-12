@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 14:21:03 +0900
+Subject: [PATCH] MoruDesk: an empty reply is asked to go on instead of ending
+ the turn
+
+---
+ packages/core/src/session/runner/llm.ts       | 12 ++++++
+ .../session/runner/publish-stream-event.ts    |  5 +++
+ packages/core/src/session/runner/step.ts      | 10 +++++
+ packages/core/test/session-runner.test.ts     | 37 +++++++++++++++++++
+ 4 files changed, 64 insertions(+)
+
+diff --git a/packages/core/src/session/runner/llm.ts b/packages/core/src/session/runner/llm.ts
+index 04958c80..034c001b 100644
+--- a/packages/core/src/session/runner/llm.ts
++++ b/packages/core/src/session/runner/llm.ts
+@@ -49,6 +49,11 @@ const MAX_MEDIA_RECOVERIES = 4
+ const CONTINUE_AFTER_OUTPUT_LIMIT =
+   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+ 
++const MAX_EMPTY_REPLIES = 2
++
++const CONTINUE_AFTER_EMPTY_REPLY =
++  "Your last response was empty: it had no text and no valid tool call, so the user saw nothing. Continue the task: make the next tool call with valid arguments, or, if the work is done, write the final answer in the user's language."
++
+ type DrainInput = Parameters<Interface["drain"]>[0]
+ 
+ const layer = Layer.effect(
+@@ -290,6 +295,7 @@ const layer = Layer.effect(
+       let mediaRecoveries = MAX_MEDIA_RECOVERIES
+       let recoverSignature = true
+       let recoverContinuation = true
++      let emptyReplies = 0
+       let retryAttempt: number | undefined
+       while (true) {
+         // Reuse boundary preparation once; retries refresh context without delivering more input.
+@@ -460,6 +466,12 @@ const layer = Layer.effect(
+             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
+             assistantMessageID = SessionMessage.ID.create()
+           }),
++          EmptyReply: Effect.fn("SessionRunner.continueEmptyReply")(function* () {
++            if (emptyReplies >= MAX_EMPTY_REPLIES) return false
++            emptyReplies++
++            yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_EMPTY_REPLY })
++            assistantMessageID = SessionMessage.ID.create()
++          }),
+           Compacted: Effect.fnUntraced(function* () {
+             recoverOverflow = false
+             mediaLimits.clearSession(sessionID)
+diff --git a/packages/core/src/session/runner/publish-stream-event.ts b/packages/core/src/session/runner/publish-stream-event.ts
+index 49ace53c..40301d86 100644
+--- a/packages/core/src/session/runner/publish-stream-event.ts
++++ b/packages/core/src/session/runner/publish-stream-event.ts
+@@ -70,6 +70,8 @@ const INPUT_FAILURES = {
+ export interface StepRecord {
+   /** The model produced visible output this attempt, which bars transparent retries and overflow recovery. */
+   readonly outputStarted: boolean
++  /** The model wrote text or began a tool call; thinking alone is not a reply. */
++  readonly replied: boolean
+   readonly providerFailed: boolean
+   /** The step's recorded assistant failure, if any. */
+   readonly failure?: SessionError.Error
+@@ -127,6 +129,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">,
+   let stepStarted = false
+   let providerFailed = false
+   let outputStarted = false
++  let wroteText = false
+   let stepFailure: SessionError.Error | undefined
+   let stepSettlement: StepRecord["finish"]
+ 
+@@ -463,6 +466,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">,
+         LiveText.set(assistantMessageID, "")
+         return
+       case "text-delta":
++        if (event.text.trim() !== "") wroteText = true
+         yield* text.append(event.id, event.text, native(event.native))
+         return
+       case "text-end":
+@@ -632,6 +636,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">,
+     /** Immutable snapshot of everything recorded for this step so far. */
+     record: (): StepRecord => ({
+       outputStarted,
++      replied: wroteText || tools.size > 0,
+       providerFailed,
+       failure: stepFailure,
+       finish: stepSettlement,
+diff --git a/packages/core/src/session/runner/step.ts b/packages/core/src/session/runner/step.ts
+index bd437ebc..e080606b 100644
+--- a/packages/core/src/session/runner/step.ts
++++ b/packages/core/src/session/runner/step.ts
+@@ -40,6 +40,7 @@ export type Outcome = Data.TaggedEnum<{
+   TrimMedia: {}
+   RequireSignature: {}
+   OutputLimit: { readonly needsContinuation: boolean }
++  EmptyReply: {}
+ }>
+ export const Outcome = Data.taggedEnum<Outcome>()
+ 
+@@ -421,6 +422,15 @@ export const make = Effect.gen(function* () {
+         const needsContinuation =
+           !endsTurn && input.prepared.request.toolChoice?.type !== "none" && record.needsContinuation
+         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })
++        // MoruDesk: a gateway drops a tool call it cannot parse and reports a normal stop. The model produced tokens, but
++        // nothing reached us, and the turn would end without a word.
++        if (
++          !endsTurn &&
++          !record.replied &&
++          record.finish?.finish === "stop" &&
++          SessionUsage.tokens(record.finish.usage).output > 0
++        )
++          return Outcome.EmptyReply()
+         return Outcome.Completed({ needsContinuation })
+       }),
+     )
+diff --git a/packages/core/test/session-runner.test.ts b/packages/core/test/session-runner.test.ts
+index c3ce3282..3bdb2ef6 100644
+--- a/packages/core/test/session-runner.test.ts
++++ b/packages/core/test/session-runner.test.ts
+@@ -7754,6 +7754,43 @@ describe("SessionRunnerLLM", () => {
+     ])
+   })
+ 
++  // MoruDesk: Ollama drops a tool call it cannot parse and reports a normal stop.
++  const emptyReply = () =>
++    TestLLM.complete(
++      { reason: "stop", usage: { outputTokens: 16, reasoningTokens: 2 } },
++      StreamEvent.reasoningStart({ id: "thinking" }),
++      StreamEvent.reasoningDelta({ id: "thinking", text: "Next I read the file" }),
++      StreamEvent.reasoningEnd({ id: "thinking" }),
++    )
++
++  scenario("carries on when a reply has tokens but no text or tool call", function* (s) {
++    yield* s.llm.push(emptyReply(), TestLLM.text("Done", "text-done"))
++
++    yield* s.runPrompt("Sum the file")
++
++    expect(s.requests).toHaveLength(2)
++    expect((yield* s.context).filter((message) => message.type === "synthetic")).toMatchObject([
++      { text: expect.stringContaining("Your last response was empty") },
++    ])
++    expect((yield* s.context).at(-1)).toMatchObject({ type: "assistant", content: [{ type: "text", text: "Done" }] })
++  })
++
++  scenario("stops asking after two more empty replies", function* (s) {
++    yield* s.llm.push(emptyReply(), emptyReply(), emptyReply())
++
++    yield* s.runPrompt("Sum the file")
++
++    expect(s.requests).toHaveLength(3)
++  })
++
++  scenario("accepts an empty reply that cost no tokens", function* (s) {
++    yield* s.llm.push(TestLLM.stop())
++
++    yield* s.runPrompt("Nothing to say")
++
++    expect(s.requests).toHaveLength(1)
++  })
++
+   scenario("settles unfinished tool input after an output limit", function* (s) {
+     yield* s.llm.push(
+       TestLLM.complete(

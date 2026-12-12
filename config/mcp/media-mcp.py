@@ -190,10 +190,11 @@ def save_video(job_id, folder):
 TOOLS = [
     {
         "name": "generate_image",
-        "description": "사용자가 이미지(그림, 사진, 일러스트, 로고 등)를 만들어 달라고 할 때 사용. 사내 게이트웨이 이미지 모델로 생성해 output_dir/generated 에 PNG 로 저장하고 경로를 돌려준다. 서버에 따라 수십 분 걸릴 수 있으니 기다린다. 한 번에 한 장만 요청한다.",
+        "description": "사용자가 이미지(그림, 사진, 일러스트, 로고 등)를 만들어 달라고 할 때 사용. 사내 게이트웨이 이미지 모델로 생성해 output_dir/generated 에 PNG 로 저장하고 경로를 돌려준다. 서버에 따라 수십 분 걸릴 수 있으니 기다린다. 한 번에 한 장만 요청한다. 숫자·파일로 그리는 차트나 그래프(막대, 꺾은선, 원형 등)에는 절대 쓰지 않는다: 값이 지어낸 그림이 된다. 그런 것은 mc-python 으로 그린다.",
         "inputSchema": {"type": "object", "required": ["prompt"], "properties": {
             "prompt": {"type": "string", "description": "만들 이미지 설명 (영어로 자세히 쓰면 품질이 좋아짐)"},
             "size": {"type": "string", "description": "예: 1024x1024. 생략 가능"},
+            "decorative_chart": {"type": "boolean", "description": "그래프가 배경이나 소품으로만 나오는 그림일 때만 true. 실제 자료의 차트를 만들 때는 쓰지 않는다"},
             "output_dir": {"type": "string", "description": "저장할 폴더. 현재 작업 폴더(절대 경로)를 넣는다"}}},
     },
     {
@@ -263,8 +264,30 @@ def shrink(f, mime):
         return data, mime
 
 
+# 차트 그림을 만들려는 요청. 이미지 모델은 자료를 읽지 못하므로 값이 모두 지어낸 것이 되는데, 보기에는 그럴듯하다.
+_DATA_FILE = re.compile(r"\.(csv|tsv|xlsx?|xlsm|parquet)\b", re.I)
+_CHART = re.compile(
+    r"\b(bar|line|pie|donut|doughnut|column|area|scatter|bubble|stacked|trend)[\s-]+(chart|graph|plot)s?\b|\bhistogram\b"
+    r"|\b(chart|graph|plot)\s+(showing|of|comparing|illustrating|depicting|displaying|with|for)\b"
+    r"|(막대|꺾은선|선|원형|원|파이|도넛|추이|비중)\s*(차트|그래프)|(차트|그래프)\s*(를|을)?\s*(그려|그리|만들|생성|작성)",
+    re.I,
+)
+
+
+def refuse_chart(prompt, decorative):
+    if _DATA_FILE.search(prompt) or (_CHART.search(prompt) and not decorative):
+        raise RuntimeError(
+            "차트·그래프는 이 도구로 만들지 않습니다. 이미지 모델은 파일을 읽지 못해 값이 모두 지어낸 그림이 됩니다. "
+            "generated/차트.py 를 write 로 저장하고 mc-python generated/차트.py 로 실행해 그리세요: "
+            "import mc_data as mc, matplotlib.pyplot as plt → df = mc.drop_total_rows(mc.clean_columns(mc.read(파일))) → "
+            "df['금액'] = mc.to_number(df['금액']) → 집계 → mc.chart_style(); fig, ax = plt.subplots(); ax.plot(...) 또는 ax.bar(...) → "
+            "mc.save_chart(fig, '이름.png')"
+        )
+
+
 def call(name, a):
     if name == "generate_image":
+        refuse_chart(a["prompt"], a.get("decorative_chart") is True)
         body = {"model": model(IMAGE_MODEL, "이미지"), "prompt": a["prompt"], "n": 1}
         if a.get("size"):
             body["size"] = a["size"]

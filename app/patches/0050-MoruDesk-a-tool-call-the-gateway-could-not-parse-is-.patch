@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 12:56:21 +0900
+Subject: [PATCH] MoruDesk: a tool call the gateway could not parse is retried
+ instead of ending the turn
+
+---
+ packages/ai/src/provider-error.ts               |  6 ++++++
+ packages/ai/test/provider-error.test.ts         | 11 +++++++++++
+ packages/core/src/model-retry.ts                | 14 +++++++++++++-
+ packages/core/test/session-runner-retry.test.ts | 10 ++++++++++
+ 4 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/packages/ai/src/provider-error.ts b/packages/ai/src/provider-error.ts
+index 22312de6..f04856c8 100644
+--- a/packages/ai/src/provider-error.ts
++++ b/packages/ai/src/provider-error.ts
+@@ -184,6 +184,11 @@ const THINKING_SIGNATURE_TEXT = /invalid \W?signature\W? in \W?thinking\W? block
+ const SERVER_ERROR_TEXT =
+   /\b(?:try again|(?:please |you can )?retry (?:the |this |your )?request|try (?:the |this |your )?request again|(?:currently |temporarily )?at capacity|overloaded|temporarily unavailable|service[-_\s]?unavailable|(?:server|internal)[-_\s]?error|server (?:is )?busy|provider returned (?:an )?error|resource[-_\s]?exhausted|upstream (?:connect|connection|request)|request buffer limit while retrying upstream)\b/i
+ 
++// MoruDesk: Ollama rejects the model's own output when a tool call is not valid JSON, such as a Windows path with single
++// backslashes ("C:\ai\cost.csv" has no \c escape). LiteLLM passes it on as a 400 invalid request, but the request was
++// fine: asking again usually gets a well-formed call.
++const BROKEN_TOOL_CALL_TEXT = /error parsing tool call/i
++
+ const Message = Schema.String.check(Schema.isPattern(/\S/))
+ 
+ const messageAt = <Fields extends Schema.Struct.Fields>(
+@@ -325,6 +330,7 @@ export function classifyProviderFailure(input: ProviderFailure): AIError["reason
+       ...details,
+       retryAfterMs: input.retryAfterMs,
+     })
++  if (BROKEN_TOOL_CALL_TEXT.test(input.message)) return new ProviderInternalError(details)
+   if (codes.some((code) => INVALID_REQUEST_CODES.has(code))) return new InvalidRequestError(details)
+   // Any remaining 4xx is a deterministic rejection of this request.
+   if (input.status !== undefined && input.status >= 400 && input.status < 500) return new InvalidRequestError(details)
+diff --git a/packages/ai/test/provider-error.test.ts b/packages/ai/test/provider-error.test.ts
+index 3ca5a90d..9393263c 100644
+--- a/packages/ai/test/provider-error.test.ts
++++ b/packages/ai/test/provider-error.test.ts
+@@ -205,6 +205,17 @@ describe("provider error classification", () => {
+     ).toEqual(["ProviderInternal", "ProviderInternal", "ProviderInternal"])
+   })
+ 
++  test("classifies a model's malformed tool call as provider internal, not a rejected request", () => {
++    const message = String.raw`litellm.BadRequestError: Ollama_chatException - KeyError: 'message', Got unexpected response from Ollama: {'error': 'error parsing tool call: raw=\'{"limit":20,"path":"C:\ai\cost.csv"}\', err=invalid character \'c\' in string escape code'}`
++    const rawBody = JSON.stringify({ error: { message, type: "invalid_request_error", param: null, code: "400" } })
++
++    expect(classifyProviderFailure({ message, rawBody })._tag).toBe("ProviderInternal")
++    expect(classifyProviderFailure({ message, rawBody, status: 400 })._tag).toBe("ProviderInternal")
++    expect(classifyProviderFailure({ message: "Invalid tool schema", rawBody, status: 400 })._tag).toBe(
++      "InvalidRequest",
++    )
++  })
++
+   test("classifies retryable server messages as provider internal", () => {
+     const message =
+       "The model is currently at capacity due to high demand. Please try again in a few minutes, or use a higher service tier for priority processing."
+diff --git a/packages/core/src/model-retry.ts b/packages/core/src/model-retry.ts
+index 57ad3f4e..1f7357df 100644
+--- a/packages/core/src/model-retry.ts
++++ b/packages/core/src/model-retry.ts
+@@ -69,12 +69,19 @@ const MAX_TIMEOUT_RETRIES = 3
+ // cover a quick restart; after that the error says what is wrong and the user can send again.
+ const MAX_REFUSED_RETRIES = 3
+ 
++// MoruDesk: a tool call the gateway could not parse is the model's slip, and a new attempt usually writes it correctly.
++// A model that keeps making the same one would not stop in ten either.
++const MAX_BROKEN_TOOL_CALL_RETRIES = 3
++const isBrokenToolCall = (error: AIError) =>
++  error.reason._tag === "ProviderInternal" && /error parsing tool call/i.test(error.reason.message)
++
+ export const policy = Effect.gen(function* () {
+   const step = yield* Schedule.toStep(schedule)
+   const unreachable = yield* Schedule.toStep(unreachableSchedule)
+   let attempt = 1
+   let timeouts = 0
+   let refused = 0
++  let broken = 0
+   return (input: Input) =>
+     Effect.gen(function* () {
+       const now = yield* Clock.currentTimeMillis
+@@ -87,10 +94,15 @@ export const policy = Effect.gen(function* () {
+       attempt++
+       if (input.cause.reason._tag === "Transport" && input.cause.reason.code === "Timeout") timeouts++
+       if (input.cause.reason._tag === "Transport" && input.cause.reason.code === "ECONNREFUSED") refused++
++      if (isBrokenToolCall(input.cause)) broken++
+       return {
+         attempt,
+         delay: Math.ceil(Duration.toMillis(duration)),
+-        retry: input.retry && timeouts <= MAX_TIMEOUT_RETRIES && refused <= MAX_REFUSED_RETRIES,
++        retry:
++          input.retry &&
++          timeouts <= MAX_TIMEOUT_RETRIES &&
++          refused <= MAX_REFUSED_RETRIES &&
++          broken <= MAX_BROKEN_TOOL_CALL_RETRIES,
+       }
+     })
+ })
+diff --git a/packages/core/test/session-runner-retry.test.ts b/packages/core/test/session-runner-retry.test.ts
+index d4373ec5..1e9d55f0 100644
+--- a/packages/core/test/session-runner-retry.test.ts
++++ b/packages/core/test/session-runner-retry.test.ts
+@@ -91,6 +91,16 @@ describe("SessionRunnerRetry.policy", () => {
+     }),
+   )
+ 
++  // MoruDesk: a tool call Ollama could not parse; three retries, then the error.
++  it.effect("retries a tool call the gateway could not parse three times", () =>
++    Effect.gen(function* () {
++      const broken = new AIError({
++        reason: new ProviderInternalError({ message: "Ollama: error parsing tool call: raw='{...}'" }),
++      })
++      expect(yield* decisions(broken, 5)).toEqual([true, true, true, false, false])
++    }),
++  )
++
+   it.effect("doesn't spend the general allowance on an unreachable host", () =>
+     Effect.gen(function* () {
+       const policy = yield* SessionRunnerRetry.policy(SessionSchema.ID.make("ses_retry"))

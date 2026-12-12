@@ -9,6 +9,7 @@
 # 들어 있다. 없는 라이브러리는 쓰는 함수에서만 필요하므로, 없으면 그 함수만 대신 방법으로 동작한다.
 from __future__ import annotations
 
+import atexit
 import codecs
 import csv
 import io
@@ -30,7 +31,8 @@ EXCEL = (".xlsx", ".xlsm", ".xls", ".xlsb", ".ods")
 
 def detect_encoding(path, sample=1_000_000):
     """CSV 의 인코딩. 한국 파일은 utf-8(BOM 포함) 아니면 cp949 가 대부분이라 그 둘을 먼저 확인한다."""
-    raw = Path(path).open("rb").read(sample)
+    with Path(path).open("rb") as f:
+        raw = f.read(sample)
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
@@ -76,7 +78,80 @@ def count_rows(path):
 
 # ---------------------------------------------------------------- 읽기
 
+_unchecked = {}   # 스크립트가 읽은 표에 있는 합계 행 {파일 이름: [적힌 말]}. 빼거나 확인하면 비운다
+
+
+@atexit.register
+def _say_left_totals():
+    for name, words in _unchecked.items():
+        print(f"[알림] {name} 에 소계·합계 행이 있는데 빼지 않았습니다 ({', '.join(words[:4])}). 위 결과에 두 번 더해진 값이 있을 수 있으니 "
+              "df = mc.drop_total_rows(df) 를 읽은 바로 다음에 넣고 다시 실행하세요. 사용자에게 맡기지 말고 지금 직접 합니다.")
+
+
 def read(path, sheet=0, header=0, usecols=None, nrows=None, **kw) -> pd.DataFrame:
+    """CSV·엑셀·parquet·JSON 을 읽는다. "1,200" 처럼 쉼표 넣은 숫자 열은 숫자로, "00123" 같은 코드는 글자 그대로 둔다.
+    합계 행을 빼지 않고 스크립트가 끝나면 알려 준다."""
+    out = _read(path, sheet, header, usecols, nrows, **kw)
+    if not {"dtype", "converters"} & set(kw):
+        for df in out.values() if isinstance(out, dict) else [out]:
+            _comma_numbers(df)
+    if sys._getframe(1).f_globals.get("__name__") == "__main__" and nrows is None:
+        for df in out.values() if isinstance(out, dict) else [out]:
+            part = df if len(df) <= 100_000 else pd.concat([df.head(50_000), df.tail(50_000)])
+            words = _total_words(part)
+            if words:
+                _unchecked[Path(path).name] = words
+    if sys._getframe(1).f_globals.get("__name__") == "__main__" and not isinstance(out, dict):
+        _say_other_sheets(Path(path), sheet)
+    return out
+
+
+def _say_other_sheets(p, sheet):
+    """시트 하나만 읽었는데 값이 있는 시트가 더 있으면 이름과 열을 알려 준다. 단가표가 다른 시트에 있는 파일이 흔하다."""
+    if p.suffix.lower() not in EXCEL:
+        return
+    try:
+        from python_calamine import CalamineWorkbook
+        book = CalamineWorkbook.from_path(str(p))
+        names = book.sheet_names
+        if len(names) < 2:
+            return
+        others = []
+        for i, name in enumerate(names):
+            if sheet in (i, name):
+                continue
+            rows = book.get_sheet_by_name(name).to_python(nrows=1)
+            if rows:
+                others.append((name, [str(v) for v in rows[0] if str(v).strip()][:10]))
+    except Exception:  # 확장자만 엑셀인 파일 등. 알림을 못 할 뿐 읽기는 이미 끝났다
+        return
+    if others:
+        now = names[sheet] if isinstance(sheet, int) else sheet
+        more = ", ".join(f"'{name}' (열: {', '.join(cols)})" for name, cols in others[:6]) + (" …" if len(others) > 6 else "")
+        print(f"[알림] {p.name} 은 시트가 {len(names)}개입니다. 지금 읽은 것은 '{now}' 이고 다른 시트: {more}. "
+              f"찾는 열이 없으면 그 시트도 읽어 합치세요: mc.read({p.name!r}, sheet={others[0][0]!r}) 와 df.merge(...)")
+
+
+_MONEY = re.compile(r"^\(?[△▲+-]?\s*[₩￦]?\s*(0|[1-9]\d{0,2}(,\d{3})+|[1-9]\d*)(\.\d+)?\s*원?\)?$")
+
+
+def _comma_numbers(df):
+    """모든 칸이 금액 모양이고 쉼표나 △ 가 있는 글자 열을 숫자로 바꾼다. 그대로 더하면 글자가 이어 붙는다."""
+    for i in range(df.shape[1]):
+        s = df.iloc[:, i]
+        if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+            continue
+        for part in (s.head(2000), s):
+            cells = part.dropna().astype(str).str.strip()
+            cells = cells[~cells.isin(["", "-"])]
+            if not len(cells) or not cells.str.match(_MONEY).all():
+                break
+        else:
+            if cells.str.contains(r"[,△▲]").any():
+                df.isetitem(i, to_number(s))
+
+
+def _read(path, sheet=0, header=0, usecols=None, nrows=None, **kw) -> pd.DataFrame:
     """CSV·TSV·엑셀을 빠르게 읽는다. CSV 는 인코딩·구분자를 알아서 찾고 pyarrow 로, 엑셀은 calamine 으로 읽는다.
     sheet=None 이면 엑셀의 모든 시트를 {시트이름: 표} 로 돌려준다."""
     p = Path(path)
@@ -107,6 +182,14 @@ def read(path, sheet=0, header=0, usecols=None, nrows=None, **kw) -> pd.DataFram
 def _read_text(p, header, usecols, nrows, kw):
     enc = kw.pop("encoding", None) or detect_encoding(p)
     sep = kw.pop("sep", None) or detect_separator(p, enc)
+    if header == 0 and not {"dtype", "converters", "names", "skiprows"} & set(kw):
+        try:   # 그냥 읽으면 "00123" 같은 코드가 123 이 된다
+            head = pd.read_csv(p, encoding=enc, sep=sep, usecols=usecols, nrows=5000, dtype=str, index_col=False)
+            codes = [c for c in head.columns if head[c].str.match(r"^\s*0\d+\s*$", na=False).any()]
+            if codes:
+                kw = {**kw, "dtype": {c: str for c in codes}}
+        except Exception:
+            pass
     if nrows is None and header == 0:
         try:
             return pd.read_csv(p, encoding=enc, sep=sep, usecols=usecols, engine="pyarrow", **kw)
@@ -283,8 +366,20 @@ TOTAL_OF = re.compile(r".*\S(?:\s*소계|\s+(?:소\s계|총?합\s?계|총\s?계|
 _NOTE_COLUMN = re.compile(r"비고|메모|적요|설명|내용|참고|note|memo|remark|comment|description", re.I)
 
 
+def _total_words(df, columns=None):
+    """합계 행에 적힌 말 (겹치지 않게)."""
+    cols = columns or [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])]
+    rows = df.loc[_total_mask(df, columns)]
+    return list(dict.fromkeys(str(v).strip() for c in cols for v in rows[c].dropna() if TOTAL.fullmatch(str(v)) or TOTAL_OF.fullmatch(str(v))))
+
+
 def total_rows(df: pd.DataFrame, columns=None) -> pd.Series:
     """'소계·합계·총계·계·Total' 이나 '서울 소계'·'합계(천원)' 이라고 적힌 행 (그대로 더하면 두 번 더해진다)."""
+    _unchecked.clear()
+    return _total_mask(df, columns)
+
+
+def _total_mask(df, columns=None):
     cols = columns or [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])]
     mask = pd.Series(False, index=df.index)
     for c in cols:
@@ -298,8 +393,7 @@ def total_rows(df: pd.DataFrame, columns=None) -> pd.Series:
 def drop_total_rows(df: pd.DataFrame, columns=None) -> pd.DataFrame:
     mask = total_rows(df, columns)
     if mask.any():
-        cols = columns or [c for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])]
-        names = list(dict.fromkeys(str(v).strip() for c in cols for v in df.loc[mask, c].dropna() if TOTAL.fullmatch(str(v)) or TOTAL_OF.fullmatch(str(v))))
+        names = _total_words(df, columns)
         print(f"[알림] 소계·합계 행 {int(mask.sum())}개를 빼고 계산합니다: {', '.join(names[:8])}{' …' if len(names) > 8 else ''}")
     return df.loc[~mask].copy()
 
@@ -343,8 +437,88 @@ def check_total(label, expected, actual, tolerance=None):
 
 # ---------------------------------------------------------------- 저장
 
-def save(df: pd.DataFrame, name, index=False) -> Path:
-    """generated/ 에 저장. .csv 는 엑셀에서 한글이 안 깨지게 utf-8-sig, .xlsx 는 엑셀, .parquet 은 parquet."""
+_shown = None   # 마지막으로 출력한 표. save 가 같은 표를 또 출력하지 않게
+
+
+def show(df: pd.DataFrame, rows=60) -> None:
+    """결과 표를 마크다운으로 출력한다. 답에 그대로 옮기면 된다 (숫자에 천 단위 쉼표)."""
+    global _shown
+    _shown = df.copy()
+    def cell(v, plain):
+        if pd.isna(v):
+            return ""
+        if isinstance(v, bool) or plain or not hasattr(v, "__round__"):
+            return str(v).replace("|", "\\|")
+        return f"{v:,.2f}".rstrip("0").rstrip(".") if v != round(v) else f"{int(v):,}"
+
+    plain = [bool(re.search(r"(코드|번호|연도|년도|년|월|일|id|no|year|month)$", str(c), re.I)) for c in df.columns]
+    print("| " + " | ".join(map(str, df.columns)) + " |")
+    print("|" + "---|" * len(df.columns))
+    for row in df.head(rows).itertuples(index=False):
+        print("| " + " | ".join(cell(v, p) for v, p in zip(row, plain)) + " |")
+    if len(df) > rows:
+        print(f"(모두 {len(df):,}줄 가운데 앞 {rows}줄. 전체는 mc.save 로 저장한다)")
+
+
+def _excel_chart(path, df, kind):
+    """저장한 엑셀의 표 옆에 엑셀 차트를 넣는다. 첫 글자 열이 이름, 숫자 열이 값. 합계 행은 범위에서 뺀다."""
+    from openpyxl import load_workbook
+    from openpyxl.chart import BarChart, LineChart, PieChart, Reference
+
+    values = [i for i, c in enumerate(df.columns) if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])]
+    names = [i for i in range(df.shape[1]) if i not in values] or [0]
+    values = [i for i in values if i != names[0]]
+    rows = len(df)
+    mask = _total_mask(df)
+    while rows and mask.iloc[rows - 1]:
+        rows -= 1
+    if not values or not rows or kind not in ("bar", "line", "pie"):
+        print("[알림] 차트를 넣지 못했습니다: 숫자 열이 있어야 하고 chart 는 'bar', 'line', 'pie' 중 하나입니다.")
+        return
+    book = load_workbook(path)
+    ws = book.active
+    chart = {"bar": BarChart, "line": LineChart, "pie": PieChart}[kind]()
+    for i in values[:1] if kind == "pie" else values[:6]:
+        chart.add_data(Reference(ws, min_col=i + 1, min_row=1, max_row=rows + 1), titles_from_data=True)
+    chart.set_categories(Reference(ws, min_col=names[0] + 1, min_row=2, max_row=rows + 1))
+    chart.title = f"{df.columns[names[0]]}별 {df.columns[values[0]]}"
+    chart.width, chart.height = 18, 9
+    if kind == "pie":
+        from openpyxl.chart.label import DataLabelList
+        chart.dataLabels = DataLabelList(showPercent=True, showVal=False, showSerName=False, showCatName=False, showLeaderLines=False)
+    else:
+        chart.x_axis.delete = chart.y_axis.delete = False   # 없으면 새 엑셀에서 축 글자가 안 보인다
+        chart.y_axis.number_format = "#,##0"
+        if len(values) == 1:
+            chart.legend = None
+    for i in values:
+        for (c,) in ws.iter_rows(min_row=2, min_col=i + 1, max_col=i + 1):
+            c.number_format = "#,##0.##" if pd.api.types.is_float_dtype(df.iloc[:, i]) else "#,##0"
+    for i in range(1, df.shape[1] + 1):
+        ws.column_dimensions[ws.cell(1, i).column_letter].width = 16
+    ws.add_chart(chart, f"{ws.cell(1, df.shape[1] + 2).column_letter}2")
+    book.save(path)
+
+
+def glued_numbers(df):
+    """글자인 금액을 그대로 더해 "551,00040,000" 처럼 이어 붙은 열이 있으면 고치는 방법을, 없으면 None 을 돌려준다."""
+    for i in range(df.shape[1]):
+        s = df.iloc[:, i]
+        if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+            continue
+        cells = s.dropna().astype(str).str.strip()
+        bad = cells[(cells.str.len() > 15) & cells.str.match(r"^[\d,()]+$") & cells.str.contains(r"[,(]") & ~cells.str.match(_MONEY)]
+        if len(bad):
+            return (f"저장하지 않았습니다: '{df.columns[i]}' 값이 더해지지 않고 글자로 이어 붙었습니다 (예: {bad.iloc[0][:30]}). "
+                    f"묶기(groupby) 전에 import mc_data as mc; df['금액'] = mc.to_number(df['금액']) 로 숫자로 바꾸세요.")
+
+
+def save(df: pd.DataFrame, name, index=False, chart=None) -> Path:
+    """generated/ 에 저장하고 저장한 표의 앞부분을 출력한다. .csv 는 엑셀에서 한글이 안 깨지게 utf-8-sig, .xlsx 는 엑셀, .parquet 은 parquet.
+    엑셀 안에 차트도 넣으려면 chart="bar" (또는 "line", "pie")."""
+    wrong = glued_numbers(df)
+    if wrong:
+        raise ValueError(wrong)
     p = Path(name)
     if not p.is_absolute() and p.parts[:1] != ("generated",):
         p = GENERATED / p
@@ -352,11 +526,18 @@ def save(df: pd.DataFrame, name, index=False) -> Path:
     ext = p.suffix.lower()
     if ext == ".xlsx":
         df.to_excel(p, index=index)
+        if chart:
+            _excel_chart(p, df if not index else df.reset_index(), chart)
     elif ext == ".parquet":
         df.to_parquet(p, index=index)
     else:
         df.to_csv(p, index=index, encoding="utf-8-sig")
     print(f"저장: {p.resolve()}")
+    # 결과를 출력하지 않은 스크립트 뒤에는 모델이 본 적 없는 숫자를 답에 지어낸다.
+    table = df.reset_index() if index else df
+    if _shown is None or not _shown.equals(table):
+        print("저장한 내용 (답에는 이 숫자만 쓴다):")
+        show(table, rows=20)
     return p
 
 
@@ -426,12 +607,42 @@ def chart_style():
     return name
 
 
+def _check_chart(fig):
+    """값 자리에 글자가 들어간 그래프는 막고, 겹친 눈금 글자와 1e7 같은 표기는 고친다."""
+    from matplotlib.ticker import FuncFormatter, ScalarFormatter
+
+    for ax in fig.axes:
+        x, y = ([str(k) for k in getattr(a.units, "_mapping", None) or []] for a in (ax.xaxis, ax.yaxis))
+        for words, other in ((y, x), (x, y)):
+            text_numbers = words and all(re.fullmatch(r"[\d,.()△▲₩￦원\s+-]+", w) for w in words)
+            if text_numbers and (other or (words is y and any("," in w for w in words))):
+                raise ValueError(
+                    f"그래프의 값이 숫자가 아니라 글자입니다 (예: {words[0][:30]!r}). 막대 높이가 실제 값이 아니라 순서가 됩니다. "
+                    "묶기(groupby) 전에 df['금액'] = mc.to_number(df['금액']) 로 바꾸고 다시 그리세요."
+                )
+        for axis in (ax.xaxis, ax.yaxis):
+            low, high = sorted(axis.get_view_interval())
+            if type(axis.get_major_formatter()) is ScalarFormatter and max(abs(low), abs(high)) >= 10_000:
+                axis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    fig.canvas.draw()
+    for ax in fig.axes:
+        labels = [t for t in ax.get_xticklabels() if t.get_visible() and t.get_text()]
+        if not labels or any(t.get_rotation() for t in labels):
+            continue
+        boxes = [t.get_window_extent() for t in labels]
+        if any(a.x1 + 2 > b.x0 for a, b in zip(boxes, boxes[1:]) if b.x0 >= a.x0):
+            for t in labels:
+                t.set(rotation=45, ha="right", rotation_mode="anchor")
+
+
 def save_chart(fig, name) -> Path:
+    if hasattr(fig, "axes") and hasattr(fig, "canvas"):
+        _check_chart(fig)
     p = Path(name)
     if not p.is_absolute() and p.parts[:1] != ("generated",):
         p = GENERATED / p
     p.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(p)
+    fig.savefig(p, bbox_inches="tight")
     print(f"저장: {p.resolve()}")
     return p
 
@@ -461,7 +672,8 @@ def duckdb_connect(path=":memory:"):
     con = duckdb.connect(path)
     ext = _runtime_dir() / "duckdb_extensions"
     if ext.is_dir():
-        con.execute(f"SET extension_directory = '{ext.as_posix()}'")
+        folder = ext.as_posix().replace("'", "''")   # C:\Users\O'Brien 같은 폴더
+        con.execute(f"SET extension_directory = '{folder}'")
         # 폐쇄망에서 내려받으려다 멈추지 않게 자동 설치를 끈다 (들어 있는 확장은 LOAD 로 바로 쓴다)
         con.execute("SET autoinstall_known_extensions = false")
     try:

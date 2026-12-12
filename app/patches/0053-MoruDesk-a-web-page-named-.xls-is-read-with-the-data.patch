@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 16:14:12 +0900
+Subject: [PATCH] MoruDesk: a web page named .xls is read with the data tool,
+ not parsed by hand
+
+---
+ packages/core/src/tool/plugin/read.ts         |  7 ++++++
+ .../core/test/tool-read-filesystem.test.ts    | 25 ++++++++++++++++---
+ 2 files changed, 29 insertions(+), 3 deletions(-)
+
+diff --git a/packages/core/src/tool/plugin/read.ts b/packages/core/src/tool/plugin/read.ts
+index 1d500fe3..afc4a0c8 100644
+--- a/packages/core/src/tool/plugin/read.ts
++++ b/packages/core/src/tool/plugin/read.ts
+@@ -376,6 +376,9 @@ const tooLarge = (line: ReadToolFileSystem.OversizedLine, next: number | undefin
+ // MoruDesk: told to continue at the next offset, a small model pages through a table of any length 20 rows at a time and
+ // runs out of room before it answers.
+ const dataTable = /\.(csv|tsv)$/i
++// Korean ERP and bank exports: a web page or tab-separated text named .xls. A model that sees the markup parses it by hand,
++// and loses leading zeros and adds up text.
++const namedExcel = /\.xls$/i
+ 
+ const mediaKind = (mime: string) => {
+   if (mime === "application/pdf") return "PDF"
+@@ -443,5 +446,9 @@ export const toModelContent = (
+         ? `[Output truncated: more rows follow from line ${output.next}. This is a data file, so do not read it page by page. Write a script that reads the whole file (import mc_data as mc; df = mc.read("${path.replaceAll("\\", "/")}")) and run it with mc-python.]`
+         : `[Output truncated. Continue reading with offset: ${output.next}]`,
+     )
++  if (namedExcel.test(path))
++    content.push(
++      `[This .xls file is really a web page or plain text. Do not parse it yourself and do not use pd.read_html. Read it in a script with import mc_data as mc; df = mc.drop_total_rows(mc.read("${path.replaceAll("\\", "/")}")) and run it with mc-python: that keeps codes such as 00123 and turns "1,200" and "(1,200)" into numbers.]`,
++    )
+   return content.join("\n")
+ }
+diff --git a/packages/core/test/tool-read-filesystem.test.ts b/packages/core/test/tool-read-filesystem.test.ts
+index 9de7b2ef..d7a31739 100644
+--- a/packages/core/test/tool-read-filesystem.test.ts
++++ b/packages/core/test/tool-read-filesystem.test.ts
+@@ -23,8 +23,18 @@ const fixture = Effect.gen(function* () {
+ const absolute = (value: string) => AbsolutePath.make(value)
+ // Bun has no CP949 encoder; these Hangul syllables and ASCII are enough for the tests.
+ const CP949: Record<string, number[]> = {
+-  일: [0xc0, 0xcf], 자: [0xc0, 0xda], 지: [0xc1, 0xf6], 역: [0xbf, 0xaa], 금: [0xb1, 0xdd], 액: [0xbe, 0xd7],
+-  서: [0xbc, 0xad], 울: [0xbf, 0xef], 똠: [0x8c, 0x63], 방: [0xb9, 0xe6], 각: [0xb0, 0xa2], 하: [0xc7, 0xcf],
++  일: [0xc0, 0xcf],
++  자: [0xc0, 0xda],
++  지: [0xc1, 0xf6],
++  역: [0xbf, 0xaa],
++  금: [0xb1, 0xdd],
++  액: [0xbe, 0xd7],
++  서: [0xbc, 0xad],
++  울: [0xbf, 0xef],
++  똠: [0x8c, 0x63],
++  방: [0xb9, 0xe6],
++  각: [0xb0, 0xa2],
++  하: [0xc7, 0xcf],
+   뷁: [0x94, 0xee],
+ }
+ const encodeCp949 = (text: string) =>
+@@ -387,7 +397,16 @@ describe("ReadToolFileSystem", () => {
+     expect(table).toContain('df = mc.read("C:/data/sales.CSV")')
+     expect(table).not.toContain("Continue reading")
+     expect(ReadTool.toModelContent("notes.txt", undefined, page)).toContain("Continue reading with offset: 2")
+-    expect(ReadTool.toModelContent("sales.csv", undefined, { ...page, next: undefined })).toBe("Read file sales.csv, lines 1-1\n1: a,b")
++    expect(ReadTool.toModelContent("sales.csv", undefined, { ...page, next: undefined })).toBe(
++      "Read file sales.csv, lines 1-1\n1: a,b",
++    )
++  })
++
++  // MoruDesk: ERP exports are web pages named .xls, and a model that sees the markup parses them by hand.
++  test("points a web page named .xls at the data tool", () => {
++    const page = { type: "text", content: "<table>", offset: 1, lineCount: 1 } as const
++    expect(ReadTool.toModelContent("D:\\erp\\a.xls", undefined, page)).toContain('mc.read("D:/erp/a.xls")')
++    expect(ReadTool.toModelContent("a.html", undefined, page)).toBe("Read file a.html, lines 1-1\n1: <table>")
+   })
+ 
+   test("keeps UTF-8 when the start is UTF-8 but the read cut a character", () => {
