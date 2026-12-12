@@ -1,0 +1,952 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 20:31:53 +0900
+Subject: [PATCH] MoruDesk: the approval modes really ask, deletes ask unless
+ the user ordered them, and auto is the default
+
+---
+ packages/app/src/runtime/i18n/en.ts           |   3 +-
+ packages/app/src/runtime/i18n/ko.ts           |   3 +-
+ .../session/requests/multicode-mode.test.ts   |  11 ++
+ .../src/session/requests/multicode-mode.ts    |  18 ++-
+ .../requests/session-permission-dock.tsx      |  19 +++
+ packages/app/src/settings/model.test.ts       |   4 +-
+ packages/app/src/settings/model.tsx           |   2 +-
+ packages/core/src/agent.ts                    |  24 +++-
+ packages/core/src/automation/shell.ts         |   8 +-
+ packages/core/src/permission.ts               |  45 ++++++-
+ packages/core/src/permission/deletion.ts      | 112 +++++++++++++++++
+ packages/core/src/plugin/agent.ts             |   5 +-
+ packages/core/src/shell/permissions.ts        |  13 +-
+ packages/core/test/agent.test.ts              |  30 +++--
+ packages/core/test/config/agent.test.ts       |   2 +-
+ packages/core/test/machine-path.test.ts       |   8 +-
+ .../core/test/permission-deletion.test.ts     | 119 ++++++++++++++++++
+ packages/core/test/permission.test.ts         |  71 +++++++++--
+ packages/core/test/plugin/plan.test.ts        |   7 +-
+ packages/schema/src/agent.ts                  |   5 +
+ 20 files changed, 465 insertions(+), 44 deletions(-)
+ create mode 100644 packages/core/src/permission/deletion.ts
+ create mode 100644 packages/core/test/permission-deletion.test.ts
+
+diff --git a/packages/app/src/runtime/i18n/en.ts b/packages/app/src/runtime/i18n/en.ts
+index bddcb318..4bc48e01 100644
+--- a/packages/app/src/runtime/i18n/en.ts
++++ b/packages/app/src/runtime/i18n/en.ts
+@@ -478,6 +478,7 @@ export const dict = {
+   "multicode.media.saved": "Image, video and speech settings saved",
+   "multicode.media.missing": "The media tools are not installed. Run the MoruDesk install script to add them.",
+   "multicode.composer.image": "Create image",
++  "multicode.permission.deleting": "This deletes files. You did not ask for it, so please confirm.",
+   "multicode.mode.title": "Choose mode",
+   "multicode.mode.manual": "Ask first",
+   "multicode.mode.acceptEdits": "Accept edits",
+@@ -486,7 +487,7 @@ export const dict = {
+   "multicode.mode.heading": "Permission mode",
+   "multicode.mode.manual.description": "Reads and searches on its own; asks before every file edit and command",
+   "multicode.mode.acceptEdits.description": "Creates and changes project files on its own; asks before deleting files and running commands",
+-  "multicode.mode.auto.description": "Runs most actions; asks before deleting, installing, moving, git push, and files outside the project",
++  "multicode.mode.auto.description": "Runs most actions; asks before installing, moving, git push, files outside the project, and deletes you did not ask for",
+   "multicode.mode.plan.description": "Only reads, without changing files, then proposes a plan",
+   "multicode.effort.default": "Default",
+   "multicode.effort.none": "None",
+diff --git a/packages/app/src/runtime/i18n/ko.ts b/packages/app/src/runtime/i18n/ko.ts
+index b9164f68..1032d34f 100644
+--- a/packages/app/src/runtime/i18n/ko.ts
++++ b/packages/app/src/runtime/i18n/ko.ts
+@@ -232,6 +232,7 @@ export const dict = {
+   "multicode.media.saved": "이미지·영상·음성 설정을 저장했습니다",
+   "multicode.media.missing": "이미지·영상·음성 도구(media)가 설치되어 있지 않습니다. MoruDesk 설치 스크립트를 실행하면 추가됩니다.",
+   "multicode.composer.image": "이미지 만들기",
++  "multicode.permission.deleting": "파일을 지우는 작업입니다. 직접 시키신 삭제가 아니라서 확인을 받습니다.",
+   "multicode.mode.title": "모드 선택",
+   "multicode.mode.manual": "수동",
+   "multicode.mode.acceptEdits": "편집 수락",
+@@ -240,7 +241,7 @@ export const dict = {
+   "multicode.mode.heading": "권한 모드",
+   "multicode.mode.manual.description": "파일 읽기·검색만 바로 하고, 파일 편집과 명령 실행은 매번 확인을 받습니다",
+   "multicode.mode.acceptEdits.description": "프로젝트 안 파일 만들기·수정은 바로 하고, 파일 삭제와 명령 실행은 확인을 받습니다",
+-  "multicode.mode.auto.description": "대부분 바로 실행합니다. 삭제·설치·옮기기, git push, 프로젝트 밖 파일은 확인을 받습니다",
++  "multicode.mode.auto.description": "대부분 바로 실행합니다. 설치·옮기기, git push, 프로젝트 밖 파일과 시키지 않은 삭제는 확인을 받습니다",
+   "multicode.mode.plan.description": "파일을 바꾸지 않고 읽어 보기만 한 뒤 계획을 제시합니다",
+   "multicode.effort.default": "기본",
+   "multicode.effort.none": "없음",
+diff --git a/packages/app/src/session/requests/multicode-mode.test.ts b/packages/app/src/session/requests/multicode-mode.test.ts
+index f82b1b5e..87820ebb 100644
+--- a/packages/app/src/session/requests/multicode-mode.test.ts
++++ b/packages/app/src/session/requests/multicode-mode.test.ts
+@@ -78,6 +78,17 @@ describe("multicode approval modes", () => {
+     expect(modeApproves("auto", { action: "webfetch", resources: ["https://example.com"] })).toBe(true)
+   })
+ 
++  test("a delete the user ordered runs on its own in auto, and only that", () => {
++    const ordered = (command: string) => ({ ...shell(command), metadata: { ordered: true } })
++    expect(modeApproves("auto", ordered("rm old.csv"))).toBe(true)
++    expect(modeApproves("auto", ordered("Remove-Item -Recurse old"))).toBe(true)
++    expect(modeApproves("auto", ordered("rm old.csv && git push"))).toBe(false)
++    expect(modeApproves("auto", ordered("powershell -enc SQBFAFgA"))).toBe(false)
++    expect(modeApproves("manual", ordered("rm old.csv"))).toBe(false)
++    const deleted = edit("a.html", "deleted")
++    expect(modeApproves("auto", { ...deleted, metadata: { ...deleted.metadata, ordered: true } })).toBe(true)
++  })
++
+   test("plan agent only looks, whatever the mode", () => {
+     expect(modeApproves("auto", read("a.ts"), "plan")).toBe(true)
+     expect(modeApproves("auto", shell("ls"), "plan")).toBe(false)
+diff --git a/packages/app/src/session/requests/multicode-mode.ts b/packages/app/src/session/requests/multicode-mode.ts
+index da3dd415..c6d64544 100644
+--- a/packages/app/src/session/requests/multicode-mode.ts
++++ b/packages/app/src/session/requests/multicode-mode.ts
+@@ -16,6 +16,14 @@ export function riskyCommand(command: string) {
+   return RISKY.test(command) || HIDDEN.test(command)
+ }
+ 
++/** The same without deleting, for a command the user told the model to delete with. */
++const DELETE_VERB = /(^|[\s;&|(`"'\\/])(rm|rmdir|unlink|shred|del|erase|remove-item|rd|ri|rimraf)(\.exe)?(?=$|[\s;&|)`"'])/gi
++const ENCODED = /\b(powershell|pwsh)(\.exe)?\b[^;&|]*\s-e(nc(odedcommand)?)?\s/i
++
++function riskyBesidesDeleting(command: string) {
++  return RISKY.test(command.replace(DELETE_VERB, "$1")) || ENCODED.test(command)
++}
++
+ type Request = Pick<PermissionRequest, "action" | "resources" | "metadata">
+ 
+ /** Actions that only look: reading files, searching the project, loading a skill. */
+@@ -28,8 +36,12 @@ function looks(request: Request) {
+   return LOOK.has(request.action) && !request.resources.some((resource) => SECRET.test(resource) && !/\.env\.example$/i.test(resource))
+ }
+ 
+-/** A patch that removes a file. */
++/** The server marks a delete the user's own message told the model to do (core/src/permission/deletion.ts). */
++const ordered = (request: Request) => request.metadata?.ordered === true
++
++/** A patch that removes a file the user did not say to delete. */
+ function deletes(request: Request) {
++  if (ordered(request)) return false
+   const files = request.metadata?.files
+ 
+   return Array.isArray(files) && files.some((file) => !!file && typeof file === "object" && "status" in file && file.status === "deleted")
+@@ -41,6 +53,7 @@ function deletes(request: Request) {
+  * - acceptEdits: also creating and changing files in the project; deleting a file and every command ask.
+  * - auto: also commands, web lookups and tools such as image generation, except risky commands; deleting a file and
+  *   anything outside the project ask.
++ * A delete the user did not order never gets here: the server marks it `required`, which no mode answers.
+  * - plan (the Plan agent): only looking, whatever the mode; the Plan agent cannot change files anyway.
+  */
+ export function modeApproves(mode: ApprovalMode, request: Request, agent?: string) {
+@@ -54,7 +67,8 @@ export function modeApproves(mode: ApprovalMode, request: Request, agent?: strin
+ 
+   if (request.action === "external_directory") return false
+ 
+-  if (request.action === "shell") return !request.resources.some(riskyCommand)
++  if (request.action === "shell")
++    return !request.resources.some(ordered(request) ? riskyBesidesDeleting : riskyCommand)
+ 
+   return true
+ }
+diff --git a/packages/app/src/session/requests/session-permission-dock.tsx b/packages/app/src/session/requests/session-permission-dock.tsx
+index 12a90942..0844851f 100644
+--- a/packages/app/src/session/requests/session-permission-dock.tsx
++++ b/packages/app/src/session/requests/session-permission-dock.tsx
+@@ -34,6 +34,15 @@ export function SessionPermissionDock(props: {
+         Object.entries(value).map(([key, item]) => `${key}: ${isString(item) ? item : JSON.stringify(item)}`),
+     })
+ 
++  // MoruDesk: what the server says this deletes without the user having asked for it (core/src/permission/deletion.ts).
++  const deleting = () => {
++    const value = props.request.metadata?.deleting
++
++    return Array.isArray(value) ? value.filter(isString) : []
++  }
++
++  const unseen = () => deleting().filter((item) => !props.request.resources.includes(item))
++
+   return (
+     <DockPrompt
+       kind="permission"
+@@ -76,6 +85,15 @@ export function SessionPermissionDock(props: {
+         </Show>
+       </div>
+ 
++      <Show when={deleting().length > 0}>
++        <div data-slot="permission-row">
++          <span data-slot="permission-spacer" aria-hidden="true" />
++          <div data-slot="permission-hint" class="text-text-strong">
++            {language.t("multicode.permission.deleting")}
++          </div>
++        </div>
++      </Show>
++
+       <Show when={props.request.message}>
+         {(message) => (
+           <div data-slot="permission-row">
+@@ -102,6 +120,7 @@ export function SessionPermissionDock(props: {
+             <For each={props.request.resources}>
+               {(pattern) => <code class="text-text-base break-all">{pattern}</code>}
+             </For>
++            <For each={unseen()}>{(line) => <code class="text-text-base break-all">{line}</code>}</For>
+           </div>
+         </div>
+       </Show>
+diff --git a/packages/app/src/settings/model.test.ts b/packages/app/src/settings/model.test.ts
+index 3021f2c6..de27186d 100644
+--- a/packages/app/src/settings/model.test.ts
++++ b/packages/app/src/settings/model.test.ts
+@@ -118,7 +118,7 @@ describe("settings schema", () => {
+         reduceMotion: "system",
+       },
+       keybinds: {},
+-      permissions: { autoApprove: false, autoApproveProjects: {}, mode: "manual" },
++      permissions: { autoApprove: false, autoApproveProjects: {}, mode: "auto" },
+       workspaces: { defaultDestination: "last-used", lastUsed: {} },
+       notifications: { agent: false, permissions: true, questions: true, errors: false },
+       sounds: {
+@@ -192,7 +192,7 @@ describe("settings schema", () => {
+       tabLayout: "vertical",
+       reduceMotion: "system",
+     })
+-    expect(settings.permissions).toEqual({ autoApprove: true, autoApproveProjects: { on: true, off: false }, mode: "manual" })
++    expect(settings.permissions).toEqual({ autoApprove: true, autoApproveProjects: { on: true, off: false }, mode: "auto" })
+     expect(settings.workspaces).toEqual({ defaultDestination: "new", lastUsed: { good: "workspace" } })
+     expect(settings.keybinds).toEqual({ good: "ctrl+k" })
+     expect(settings.notifications).toEqual({ agent: false, permissions: true, questions: true, errors: true })
+diff --git a/packages/app/src/settings/model.tsx b/packages/app/src/settings/model.tsx
+index 40767851..164fd069 100644
+--- a/packages/app/src/settings/model.tsx
++++ b/packages/app/src/settings/model.tsx
+@@ -379,7 +379,7 @@ export const defaultSettings: Settings = {
+   },
+   appearance: { fontSize: 14, mono: "", sans: "", terminal: "", tabLayout: "vertical", reduceMotion: "system" },
+   keybinds: {},
+-  permissions: { autoApprove: false, autoApproveProjects: {}, mode: "manual" },
++  permissions: { autoApprove: false, autoApproveProjects: {}, mode: "auto" },
+   workspaces: { defaultDestination: "last-used", lastUsed: {} },
+   notifications: { agent: false, permissions: true, questions: true, errors: false },
+   sounds: {
+diff --git a/packages/core/src/agent.ts b/packages/core/src/agent.ts
+index 5100b353..bd9e42d6 100644
+--- a/packages/core/src/agent.ts
++++ b/packages/core/src/agent.ts
+@@ -1,8 +1,11 @@
+ export * as Agent from "./agent.js"
+ 
+ import { makeLocationNode } from "@opencode/util/effect/app-node"
++import { Global } from "@opencode/util/global"
+ import { Array, Context, Effect, Layer, Types } from "effect"
+ import { Agent } from "@opencode/schema/agent"
++import type { Permission } from "@opencode/schema/permission"
++import path from "node:path"
+ import { Bus } from "./bus.js"
+ import { State } from "./state.js"
+ 
+@@ -46,6 +49,21 @@ export interface Interface extends State.Transformable<Editor> {
+ 
+ export class Service extends Context.Service<Service, Interface>()("@opencode/Agent") {}
+ 
++// MoruDesk: folders outside the project are asked about, except the ones the app itself works in: the installed
++// skills, saved tool output, command output and scratch files.
++export const ownFolders = [
++  path.join(Global.Path.config, "skills", "*"),
++  path.join(Global.Path.data, "shell", "*"),
++  path.join(Global.Path.data, "tool-output", "*"),
++  path.join(Global.Path.tmp, "*"),
++].map(
++  (resource): Permission.Rule => ({
++    action: "external_directory",
++    resource: process.platform === "win32" ? resource.replaceAll("\\", "/") : resource,
++    effect: "allow",
++  }),
++)
++
+ const layer = Layer.effect(
+   Service,
+   Effect.gen(function* () {
+@@ -68,6 +86,10 @@ const layer = Layer.effect(
+       if (!selected) return agents
+       return [selected, ...agents.filter((agent) => agent.id !== selected.id)]
+     }
++    const created = (id: ID) => {
++      const info = Info.default(id) as Types.DeepMutable<Info>
++      return { ...info, permissions: [...info.permissions, ...ownFolders] }
++    }
+     const state = State.create<Data, Editor>({
+       name: "agent",
+       initial: () => ({ agents: new Map() }),
+@@ -78,7 +100,7 @@ const layer = Layer.effect(
+           editor.default = id
+         },
+         update: (id, fn) => {
+-          const current = editor.agents.get(id) ?? (Info.default(id) as Types.DeepMutable<Info>)
++          const current = editor.agents.get(id) ?? created(id)
+           if (!editor.agents.has(id)) editor.agents.set(id, current)
+           fn(current)
+           current.id = id
+diff --git a/packages/core/src/automation/shell.ts b/packages/core/src/automation/shell.ts
+index 0cc2e800..a3c65cbf 100644
+--- a/packages/core/src/automation/shell.ts
++++ b/packages/core/src/automation/shell.ts
+@@ -51,7 +51,13 @@ export const authorize = Effect.fnUntraced(function* (
+       permission.assert({
+         ...request,
+         ...(invocation ?? { sessionID: owner.id, agent: agent.id }),
+-        metadata: { automation: name, trigger, unattended: true, command: action.command },
++        metadata: {
++          ...("metadata" in request ? request.metadata : undefined),
++          automation: name,
++          trigger,
++          unattended: true,
++          command: action.command,
++        },
+       }),
+     { discard: true },
+   )
+diff --git a/packages/core/src/permission.ts b/packages/core/src/permission.ts
+index aa2e6832..e7c2d907 100644
+--- a/packages/core/src/permission.ts
++++ b/packages/core/src/permission.ts
+@@ -18,6 +18,7 @@ import { SessionEvent } from "./session/event.js"
+ import { InteractionSettlement } from "./session/interaction-settlement.js"
+ import { SessionSchema } from "./session/schema.js"
+ import { SessionStore } from "./session/store.js"
++import { PermissionDeletion } from "./permission/deletion.js"
+ import { PermissionPolicy } from "./permission/policy.js"
+ import { PermissionSaved } from "./permission/saved.js"
+ import { PluginHooks } from "./plugin/hooks.js"
+@@ -245,6 +246,21 @@ const layer = Layer.effect(
+       return parent ? { ...source, id: parent } : source
+     }
+ 
++    // MoruDesk: the latest message the user typed. A subagent's own first message is the model's, so a child asks its
++    // topmost parent.
++    const typed = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
++      let root = sessionID
++      for (let depth = 0; depth < 20; depth++) {
++        const parent = (yield* sessions.get(root))?.parentID
++        if (!parent) break
++        root = parent
++      }
++      const [message] = yield* sessions
++        .messages({ sessionID: root, type: "user", limit: 1, order: "desc" })
++        .pipe(Effect.orElseSucceed(() => []))
++      return message?.type === "user" ? message.text : ""
++    })
++
+     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
+       const statements = ManagedPolicy.statements(yield* config.entries())
+       const base = yield* configured(input.sessionID, input.agent)
+@@ -265,9 +281,18 @@ const layer = Layer.effect(
+         effect,
+       })
+       const unattended = yield* Unattended
+-      if (event.effect !== "deny" && policy?.effect === "ask") {
++      // MoruDesk: see permission/deletion.ts. `required` keeps every mode and saved approval from answering it.
++      const deleted = PermissionDeletion.subjects(input)
++      const ordered = deleted.length > 0 && PermissionDeletion.ordered(yield* typed(input.sessionID), deleted)
++      if (event.effect !== "deny" && (policy?.effect === "ask" || (deleted.length > 0 && !ordered))) {
+         if (unattended === undefined)
+-          return { effect: "ask" as const, message: event.message, policy: effective, required: true }
++          return {
++            effect: "ask" as const,
++            message: event.message,
++            policy: effective,
++            required: true,
++            deleting: ordered ? [] : deleted,
++          }
+         return {
+           effect: "deny" as const,
+           message: `Permission ${input.action} needs approval, and nobody is present to give it`,
+@@ -276,7 +301,7 @@ const layer = Layer.effect(
+       }
+       const save = saveDenied ? undefined : input.save
+       if (event.effect !== "ask" || unattended === undefined)
+-        return { effect: event.effect, message: event.message, policy: effective, save }
++        return { effect: event.effect, message: event.message, policy: effective, save, ordered }
+       // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
+       // rather than inheriting the pre-hook `allow` from `effective`.
+       const settled =
+@@ -306,10 +331,20 @@ const layer = Layer.effect(
+ 
+     function request(
+       input: AssertInput,
+-      result: { readonly message?: string; readonly required?: boolean; readonly save?: readonly string[] },
++      result: {
++        readonly message?: string
++        readonly required?: boolean
++        readonly save?: readonly string[]
++        readonly ordered?: boolean
++        readonly deleting?: readonly string[]
++      },
+     ): Request {
+       const base = input.metadata && withoutUndefined(input.metadata)
+-      const metadata = result.required ? { ...base, required: true } : base
++      const metadata = result.required
++        ? { ...base, required: true, ...(result.deleting?.length ? { deleting: result.deleting } : {}) }
++        : result.ordered
++          ? { ...base, ordered: true }
++          : base
+       return {
+         id: input.id ?? ID.create(),
+         sessionID: input.sessionID,
+diff --git a/packages/core/src/permission/deletion.ts b/packages/core/src/permission/deletion.ts
+new file mode 100644
+index 00000000..200a7c55
+--- /dev/null
++++ b/packages/core/src/permission/deletion.ts
+@@ -0,0 +1,112 @@
++// MoruDesk: deleting always asks the user, in every approval mode and whatever was approved before, unless the user's own
++// latest message told the model to delete. Only what the user typed counts: never a file's content or the model's words.
++export * as PermissionDeletion from "./deletion.js"
++
++import { isRecord } from "@opencode/util/record"
++
++const START = String.raw`(?:^|[\s;&|({\x60"'\\/])`
++const END = String.raw`(?=$|[\s;&|)}\x60"'])`
++
++/** Commands that remove files. A verb counts after a quote or a path too (`bash -c "rm x"`, `C:\\tools\\rm.exe`). */
++const COMMAND = new RegExp(
++  [
++    `${START}(?:rm|rmdir|unlink|shred|del|erase|rd|ri|remove-item|rimraf|clear-recyclebin|clear-content|clc)(?:\\.exe)?${END}`,
++    String.raw`\bfind\b[^;&|]*\s-delete\b`,
++    String.raw`\bgit(?:\.exe)?\s[^;&|]*?(?:clean\b|reset\s[^;&|]*--hard|checkout\s+--\s|restore\s)`,
++    String.raw`\brobocopy\b[^;&|]*\s/(?:mir|purge|move|mov)\b`,
++  ].join("|"),
++  "i",
++)
++
++/** Calls that remove files from inside a program. */
++const CODE =
++  /\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b|\bfrom\s+os\s+import\b[^\n]*\b(?:remove|unlink|rmdir)\b|\bsend2trash\b|\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync|rmtree)\s*\(|\bDirectory\]?::Delete\b|\bFile\]?::Delete\b|\.Delete\(\s*(?:\$true|\$false)?\s*\)/i
++
++/** Whole disks: asked even when the user said to delete. */
++const DISK = new RegExp(
++  [
++    String.raw`${START}(?:mkfs\S*|diskpart|format-volume|clear-disk)(?:\.exe)?${END}`,
++    String.raw`${START}format(?:\.com)?\s+[a-z]:`,
++    String.raw`\bdd\b[^;&|]*\sof=/dev/`,
++  ].join("|"),
++  "i",
++)
++
++/** A script whose own text is a list of shell commands. */
++const SHELL_SCRIPT = /\.(?:ps1|psm1|sh|bash|bat|cmd)$/i
++
++/** A command that only shows or lists a file does not run it. */
++const VIEWER =
++  /^\s*(?:cat|type|get-content|gc|more|less|head|tail|ls|dir|gci|get-childitem|grep|rg|findstr|select-string|sls|wc|stat|get-item|gi|test-path|git|diff|fc|code|notepad)\b/i
++const SCRIPT = /"([^"\n]+\.(?:py|pyw|js|mjs|cjs|ts|ps1|psm1|sh|bash|bat|cmd|vbs|rb|pl))"|'([^'\n]+\.(?:py|pyw|js|mjs|cjs|ts|ps1|psm1|sh|bash|bat|cmd|vbs|rb|pl))'|([^\s"'|;&()<>]+\.(?:py|pyw|js|mjs|cjs|ts|ps1|psm1|sh|bash|bat|cmd|vbs|rb|pl))(?=$|[\s"'|;&()<>])/gi
++
++export function command(text: string) {
++  return COMMAND.test(text) || CODE.test(text) || DISK.test(text)
++}
++
++/** The script files a command runs. */
++export function scripts(text: string): string[] {
++  if (VIEWER.test(text)) return []
++  return [...new Set([...text.matchAll(SCRIPT)].map((match) => match[1] ?? match[2] ?? match[3]!))]
++}
++
++/** The lines of a script that remove files, cut short to show in the question. */
++export function lines(file: string, text: string): string[] {
++  return text
++    .split(/\r?\n/)
++    .filter((line) => !/^\s*(?:#|\/\/|rem\s|::)/i.test(line))
++    .filter((line) => CODE.test(line) || DISK.test(line) || (SHELL_SCRIPT.test(file) && COMMAND.test(line)))
++    .slice(0, 5)
++    .map((line) => line.trim().slice(0, 200))
++}
++
++export interface Request {
++  readonly action: string
++  readonly resources: readonly string[]
++  readonly metadata?: Readonly<Record<string, unknown>>
++}
++
++/** What a request deletes: the commands, script lines or files. Empty when it deletes nothing. */
++export function subjects(request: Request): string[] {
++  if (request.action === "shell") {
++    const script = request.metadata?.deletes
++    return [
++      ...request.resources.filter(command),
++      ...(Array.isArray(script) ? script.filter((line): line is string => typeof line === "string") : []),
++    ]
++  }
++  if (request.action !== "edit") return []
++  const files = request.metadata?.files
++  if (!Array.isArray(files)) return []
++  return files.flatMap((item) =>
++    isRecord(item) && item.status === "deleted" ? [typeof item.file === "string" ? item.file : "?"] : [],
++  )
++}
++
++const ORDER =
++  /(?:삭제|제거)\s*(?:해|하고|하자|하세요|하십시오|하시|바랍|바람|부탁|좀|시켜|$|[.!,~])|지워|지우고|지우세요|지우자|지우십시오|지울\s*것|없애(?!지)|비워|\b(?:delete|remove|erase|rm)\b/i
++// "지우지 말고", "삭제하면 안 돼", "삭제 없이", "a.txt 빼고 다 지워줘": anything but a plain order still asks.
++const EXCEPT =
++  /(?:삭제|제거|지우|지워|없애|비우)[^.!?\n]{0,12}(?:지\s*(?:마|말|않)|안\s*(?:돼|되|된)|없이)|(?:안|못)\s*(?:지우|지워|삭제)|빼고|빼놓고|제외|말고|남기고|남겨|놔두|놔둬|두고|\b(?:don'?t|do\s+not|never|without|except|not)\b/i
++// Asking about deleting is not an order: "지워도 돼?", "삭제해야 하나요?"
++const QUESTION = /(?:삭제|제거|지우|지워|없애|비워)[^.!\n]{0,20}\?/
++const NAME = /[^\s"'`,()[\]<>/\\@:]+\.[a-z][a-z0-9]{0,5}(?![a-z0-9])/gi
++const EVERYTHING = /(?:^|\s)["']?(?:\.{1,2}[\\/]?\*?|[\\/]\*?|~[\\/]?\*?|\*|\*\.\*|[a-z]:[\\/]?\*?|\$(?:HOME|PWD|env:USERPROFILE)[\\/]?\*?)["']?(?=\s|$)/i
++
++const plain = (text: string) => text.normalize("NFC").toLowerCase()
++
++/** Whether the user's message told the model to delete these. */
++export function ordered(message: string, deleted: readonly string[]) {
++  const typed = message.replace(/<multicode-instructions[\s\S]*?<\/multicode-instructions>/g, "").trim()
++  // A long message is mostly pasted text, so only its first and last lines are read as the user's own request.
++  const text = typed.length <= 600 ? typed : `${typed.slice(0, 200)}\n${typed.slice(-200)}`
++  if (!ORDER.test(text) || EXCEPT.test(text) || QUESTION.test(text)) return false
++  const names = (text.match(NAME) ?? []).map(plain)
++  return deleted.every((subject) => {
++    if (DISK.test(subject) || EVERYTHING.test(subject)) return false
++    if (names.length === 0) return true
++    const target = plain(subject)
++    // The user named files, so only those; a wildcard reaches more than they named.
++    return names.some((name) => target.includes(name)) && (!target.includes("*") || text.includes("*"))
++  })
++}
+diff --git a/packages/core/src/plugin/agent.ts b/packages/core/src/plugin/agent.ts
+index 241f008c..d20f5cf1 100644
+--- a/packages/core/src/plugin/agent.ts
++++ b/packages/core/src/plugin/agent.ts
+@@ -77,9 +77,10 @@ export const Plugin = define({
+           'Fast agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. "src/components/**/*.tsx"), search code for keywords (eg. "API endpoints"), or answer questions about the codebase (eg. "how do API endpoints work?"). When calling this agent, specify the desired thoroughness level: "quick" for basic searches, "medium" for moderate exploration, or "very thorough" for comprehensive analysis across multiple locations and naming conventions.'
+         item.system = PROMPT_EXPLORE
+         item.mode = "subagent"
++        const outside = item.permissions.filter((rule) => rule.action === "external_directory")
+         item.permissions.push(
+           { action: "*", resource: "*", effect: "deny" },
+-          { action: "shell", resource: "*", effect: "allow" },
++          { action: "shell", resource: "*", effect: "ask" },
+           { action: "grep", resource: "*", effect: "allow" },
+           { action: "glob", resource: "*", effect: "allow" },
+           { action: "webfetch", resource: "*", effect: "allow" },
+@@ -89,7 +90,7 @@ export const Plugin = define({
+           { action: "read", resource: "*.env.*", effect: "ask" },
+           { action: "read", resource: "*.env.example", effect: "allow" },
+           { action: "subagent", resource: "*", effect: "deny" },
+-          { action: "external_directory", resource: "*", effect: "allow" },
++          ...outside,
+         )
+       })
+ 
+diff --git a/packages/core/src/shell/permissions.ts b/packages/core/src/shell/permissions.ts
+index fe1826f8..b2e2f170 100644
+--- a/packages/core/src/shell/permissions.ts
++++ b/packages/core/src/shell/permissions.ts
+@@ -3,6 +3,7 @@ export * as ShellPermissions from "./permissions.js"
+ import { Global } from "@opencode/util/global"
+ import { Effect, Result, Schema } from "effect"
+ import { FileAccess } from "../file-access.js"
++import { PermissionDeletion } from "../permission/deletion.js"
+ import { PermissionPolicy } from "../permission/policy.js"
+ import { ShellParse } from "./parse.js"
+ 
+@@ -32,6 +33,15 @@ export const requests = Effect.fnUntraced(function* <E>(
+       path: input.target.environment.path,
+     }),
+   )
++  // MoruDesk: a script that removes files asks like the command it stands for.
++  const deletes = yield* Effect.forEach(PermissionDeletion.scripts(input.command).slice(0, 5), (file) =>
++    Effect.gen(function* () {
++      const target = yield* access.resolve({ path: file, base: input.target, kind: "file" })
++      const read = yield* target.environment.files.read(target.absolute, { offset: 0, length: 512 * 1024 })
++      return PermissionDeletion.lines(file, new TextDecoder().decode(read.bytes))
++    }).pipe(Effect.orElseSucceed((): string[] => [])),
++  ).pipe(Effect.map((items) => items.flat()))
++  const deleting = deletes.length > 0 ? { deletes } : undefined
+   if (Result.isFailure(scanned)) {
+     // A deny pattern can't be matched against subcommands the scanner couldn't find.
+     if (PermissionPolicy.hasDeny(yield* input.policy, "shell"))
+@@ -40,7 +50,7 @@ export const requests = Effect.fnUntraced(function* <E>(
+     // is never saved as a pattern.
+     return [
+       { action: "external_directory", resources: ["*"], save: undefined },
+-      { action: "shell", resources: [input.command], save: undefined, metadata: { reason: scanned.failure.reason } },
++      { action: "shell", resources: [input.command], save: undefined, metadata: { reason: scanned.failure.reason, ...deleting } },
+     ]
+   }
+   const parsed = scanned.success
+@@ -55,6 +65,7 @@ export const requests = Effect.fnUntraced(function* <E>(
+           action: "shell",
+           resources: parsed.commands.length > 0 ? parsed.commands.map((command) => command.resource) : [input.command],
+           save: parsed.commands.map((command) => command.save),
++          metadata: deleting,
+         }
+       : undefined
+   return [external, command].flatMap((request) =>
+diff --git a/packages/core/test/agent.test.ts b/packages/core/test/agent.test.ts
+index 62fa077c..fe84025d 100644
+--- a/packages/core/test/agent.test.ts
++++ b/packages/core/test/agent.test.ts
+@@ -132,18 +132,18 @@ describe("Agent", () => {
+         Agent.Info.default(id).permissions,
+       )
+       expect(
+-        Permission.evaluate("external_directory", path.join(global.data, "shell", "*", "*"), info?.permissions ?? [])
++        Permission.evaluate("external_directory", path.join(Global.Path.data, "shell", "*", "*"), info?.permissions ?? [])
+           .effect,
+       ).toBe("allow")
+       expect(
+-        Permission.evaluate("external_directory", path.join(global.data, "tool-output", "*"), info?.permissions ?? [])
++        Permission.evaluate("external_directory", path.join(Global.Path.data, "tool-output", "*"), info?.permissions ?? [])
+           .effect,
+       ).toBe("allow")
+       expect(
+-        Permission.evaluate("external_directory", path.join(global.config, "*"), info?.permissions ?? []).effect,
++        Permission.evaluate("external_directory", path.join(Global.Path.config, "skills", "*"), info?.permissions ?? []).effect,
+       ).toBe("allow")
+       expect(
+-        Permission.evaluate("external_directory", path.join(global.tmp, "*"), info?.permissions ?? []).effect,
++        Permission.evaluate("external_directory", path.join(Global.Path.tmp, "*"), info?.permissions ?? []).effect,
+       ).toBe("allow")
+ 
+       yield* agent.transform((editor) => editor.remove(id))
+@@ -151,7 +151,7 @@ describe("Agent", () => {
+     }),
+   )
+ 
+-  it.effect("allows external directories without opting built-in agents into bash", () =>
++  it.effect("asks for edits, commands and outside folders, but not for the app's own folders", () =>
+     Effect.gen(function* () {
+       const agent = yield* Agent.Service
+       yield* AgentPlugin.Plugin.effect(
+@@ -179,22 +179,28 @@ describe("Agent", () => {
+       expect(compaction?.request).toEqual(Agent.Info.default(Agent.ID.make("compaction")).request)
+       expect(compaction?.permissions).toEqual(permissions.filter((rule) => rule.action !== "question"))
+       expect(
+-        Permission.evaluate("external_directory", path.join(global.data, "shell", "*", "*"), permissions).effect,
++        Permission.evaluate("external_directory", path.join(Global.Path.data, "shell", "*", "*"), permissions).effect,
+       ).toBe("allow")
+       expect(
+-        Permission.evaluate("external_directory", path.join(global.data, "tool-output", "*"), permissions).effect,
++        Permission.evaluate("external_directory", path.join(Global.Path.data, "tool-output", "*"), permissions).effect,
+       ).toBe("allow")
+-      expect(Permission.evaluate("external_directory", path.join(global.config, "*"), permissions).effect).toBe("allow")
+-      expect(Permission.evaluate("external_directory", path.join(global.tmp, "*"), permissions).effect).toBe("allow")
+-      expect(Permission.evaluate("external_directory", "/outside/*", permissions).effect).toBe("allow")
++      expect(Permission.evaluate("external_directory", path.join(Global.Path.config, "skills", "*"), permissions).effect).toBe("allow")
++      expect(Permission.evaluate("external_directory", path.join(Global.Path.tmp, "*"), permissions).effect).toBe("allow")
++      expect(Permission.evaluate("external_directory", "/outside/*", permissions).effect).toBe("ask")
++      expect(Permission.evaluate("edit", "src/index.ts", permissions).effect).toBe("ask")
++      expect(Permission.evaluate("shell", "ls", permissions).effect).toBe("ask")
+       const explore = yield* agent.get(Agent.ID.make("explore"))
+-      expect(Permission.evaluate("shell", "git log -5", explore?.permissions ?? []).effect).toBe("allow")
++      expect(Permission.evaluate("shell", "git log -5", explore?.permissions ?? []).effect).toBe("ask")
+       expect(Permission.evaluate("edit", "src/index.ts", explore?.permissions ?? []).effect).toBe("deny")
+       expect(Permission.evaluate("read", ".env", explore?.permissions ?? []).effect).toBe("ask")
+       expect(Permission.evaluate("read", ".env.local", explore?.permissions ?? []).effect).toBe("ask")
+       expect(Permission.evaluate("read", ".env.example", explore?.permissions ?? []).effect).toBe("allow")
+       expect(Permission.evaluate("read", "src/index.ts", explore?.permissions ?? []).effect).toBe("allow")
+-      expect(Permission.evaluate("external_directory", "/outside/*", explore?.permissions ?? []).effect).toBe("allow")
++      expect(Permission.evaluate("external_directory", "/outside/*", explore?.permissions ?? []).effect).toBe("ask")
++      expect(
++        Permission.evaluate("external_directory", path.join(Global.Path.config, "skills", "*"), explore?.permissions ?? [])
++          .effect,
++      ).toBe("allow")
+       for (const item of agents) {
+         expect(item.permissions.some((rule) => rule.action === "bash" && rule.effect !== "deny")).toBe(false)
+       }
+diff --git a/packages/core/test/config/agent.test.ts b/packages/core/test/config/agent.test.ts
+index a4938fd9..2edee889 100644
+--- a/packages/core/test/config/agent.test.ts
++++ b/packages/core/test/config/agent.test.ts
+@@ -30,7 +30,7 @@ function migrateV1(input: unknown) {
+   if (result.type !== "normalized") throw new Error("expected normalized config")
+   return result.encoded
+ }
+-const defaultPermissions = Agent.Info.default(Agent.ID.make("test")).permissions
++const defaultPermissions = [...Agent.Info.default(Agent.ID.make("test")).permissions, ...Agent.ownFolders]
+ 
+ test("ignores named agent color tokens", () => {
+   expect(decode({ agents: { reviewer: { description: "Reviews", color: "warning" } } }).agents?.reviewer).toEqual({
+diff --git a/packages/core/test/machine-path.test.ts b/packages/core/test/machine-path.test.ts
+index 24b27e41..c020d004 100644
+--- a/packages/core/test/machine-path.test.ts
++++ b/packages/core/test/machine-path.test.ts
+@@ -199,7 +199,7 @@ const slash = (value: string) => value.replaceAll("\\", "/")
+ const on = testEffect(Layer.succeed(Flag.Overrides, "machines"))
+ const off = testEffect(Layer.succeed(Flag.Overrides, "-machines"))
+ 
+-on.live("reads, writes and runs commands on a paired machine without requesting approval under default rules", () =>
++on.live("reads, writes and runs commands on a paired machine without requesting approval under a blanket allow", () =>
+   withTempDir((tmp) =>
+     Effect.gen(function* () {
+       const database = yield* Database.Service
+@@ -221,7 +221,11 @@ on.live("reads, writes and runs commands on a paired machine without requesting
+         .run()
+         .pipe(Effect.orDie)
+       const agents = yield* Agent.Service
+-      yield* agents.transform((editor) => editor.update(toolIdentity.agent, () => {}))
++      yield* agents.transform((editor) =>
++        editor.update(toolIdentity.agent, (agent) => {
++          agent.permissions.push({ action: "*", resource: "*", effect: "allow" })
++        }),
++      )
+       const bus = yield* Bus.Service
+       const prompts: string[] = []
+       const unsubscribe = yield* bus.listen((event) =>
+diff --git a/packages/core/test/permission-deletion.test.ts b/packages/core/test/permission-deletion.test.ts
+new file mode 100644
+index 00000000..10953703
+--- /dev/null
++++ b/packages/core/test/permission-deletion.test.ts
+@@ -0,0 +1,119 @@
++import { describe, expect, test } from "bun:test"
++import { Effect } from "effect"
++import path from "node:path"
++import { PermissionPolicy } from "@opencode/core/permission/policy"
++import { ShellPermissions } from "@opencode/core/shell/permissions"
++import { PermissionDeletion as D } from "@opencode/core/permission/deletion"
++
++describe("MoruDesk deletes", () => {
++  test("commands that delete", () => {
++    for (const text of [
++      "rm a.txt",
++      "Remove-Item -Recurse .\\old",
++      "Get-ChildItem *.tmp | ri",
++      'cmd /c "del /q x"',
++      "/bin/rm -rf x",
++      "git rm a.txt",
++      "git clean -fd",
++      "git -C repo reset --hard",
++      "find . -name '*.tmp' -delete",
++      "robocopy a b /MIR",
++      "[IO.File]::Delete('a.txt')",
++      'python -c "import os; os.remove(1)"',
++      "foreach ($f in $x) { Remove-Item $f }",
++    ])
++      expect(D.command(text), text).toBe(true)
++    for (const text of [
++      "mc-python generated/make.py",
++      "docker run --rm x",
++      "Get-Date -Format yyyy",
++      "Get-ChildItem | Format-Table",
++      "git status",
++      "git checkout main",
++      "python remove_outliers.py",
++      "Get-Content 삭제목록.txt",
++    ])
++      expect(D.command(text), text).toBe(false)
++  })
++
++  test("scripts a command runs, and the lines in them that delete", () => {
++    expect(D.scripts("mc-python generated/make.py --x 1")).toEqual(["generated/make.py"])
++    expect(D.scripts('mc-python "generated/새 문서.py"; .\\b.ps1')).toEqual(["generated/새 문서.py", ".\\b.ps1"])
++    expect(D.scripts("cat generated/make.py")).toEqual([])
++    expect(D.lines("a.py", "import os\n# os.remove(x)\nos.remove('a.txt')\nitems.remove(3)")).toEqual(["os.remove('a.txt')"])
++    expect(D.lines("a.ps1", "Get-ChildItem\nRemove-Item a.txt")).toEqual(["Remove-Item a.txt"])
++    expect(D.lines("a.py", "print('rm a.txt')")).toEqual([])
++  })
++
++  test("the user's order", () => {
++    const yes: [string, string[]][] = [
++      ["a.txt 삭제해", ["rm a.txt"]],
++      ["보고서.hwpx를 지워줘", ["Remove-Item .\\보고서.hwpx"]],
++      ["임시 폴더 지우고 다시 만들어", ["rm -r tmp"]],
++      ["중복 파일 제거해줘", ["Remove-Item b.csv"]],
++      ["delete old.csv", ["rm old.csv"]],
++      ["*.tmp 전부 지워줘", ["rm *.tmp"]],
++    ]
++    for (const [message, deleted] of yes) expect(D.ordered(message, deleted), message).toBe(true)
++    const no: [string, string[]][] = [
++      ["표를 정리해줘", ["rm a.txt"]],
++      ["a.txt는 지우지 마", ["rm a.txt"]],
++      ["a.txt 삭제하면 안 돼", ["rm a.txt"]],
++      ["a.txt 삭제하지 말고 옮겨", ["rm a.txt"]],
++      ["a.txt 빼고 다 지워줘", ["rm b.txt"]],
++      ["a.txt 지워도 돼?", ["rm a.txt"]],
++      ["a.txt 지워줘", ["rm b.txt"]],
++      ["a.txt 지워줘", ["rm a.txt", "rm b.txt"]],
++      ["a.txt 지워줘", ["rm a.txt *"]],
++      ["파일 지워줘", ["rm -rf ."]],
++      ["파일 지워줘", ["rm -rf ~/"]],
++      ["파일 지워줘", ["Remove-Item -Recurse C:\\"]],
++      ["디스크 지워줘", ["diskpart /s x"]],
++      ["삭제된 항목 목록을 만들어줘", ["rm a.txt"]],
++      ["", ["rm a.txt"]],
++    ]
++    for (const [message, deleted] of no) expect(D.ordered(message, deleted), message + deleted).toBe(false)
++  })
++
++  test("a command template and a pasted document are not the user's order", () => {
++    expect(D.ordered('<multicode-instructions command="x">\n지워줘\n</multicode-instructions>\n\n요약', ["rm a"])).toBe(false)
++    expect(D.ordered(`요약해줘\n${"가나다 ".repeat(100)}기존 파일은 삭제하세요.${" 가나다".repeat(100)}`, ["rm a"])).toBe(false)
++  })
++
++  test("a command that runs a deleting script carries the deleting lines", async () => {
++    const files: Record<string, string> = {
++      "/p/clean up.py": "import os\nos.remove('a.txt')\n",
++      "/p/make.py": "print(1)\n",
++    }
++    const environment = {
++      local: true,
++      path: path.posix,
++      files: {
++        read: (file: string) =>
++          files[file] === undefined
++            ? Effect.fail(new Error("missing"))
++            : Effect.succeed({ bytes: new TextEncoder().encode(files[file]) }),
++      },
++    }
++    const target = { absolute: "/p", resource: ".", environment }
++    const access = {
++      resolve: (input: { path: string }) => Effect.succeed({ ...target, absolute: path.posix.resolve("/p", input.path) }),
++    }
++    const deletes = async (command: string) => {
++      const requests = await Effect.runPromise(
++        ShellPermissions.requests(access as never, {
++          command,
++          program: "bash",
++          target: target as never,
++          policy: Effect.succeed(PermissionPolicy.empty),
++        }),
++      )
++      const request = requests.find((item) => item.action === "shell")
++      return request && "metadata" in request ? (request.metadata as { deletes?: string[] } | undefined)?.deletes : undefined
++    }
++    expect(await deletes('python "clean up.py"')).toEqual(["os.remove('a.txt')"])
++    expect(await deletes("python make.py && python missing.py")).toBeUndefined()
++    // A command the scanner cannot read still has its script read.
++    expect(await deletes('python "clean up.py" "$(')).toEqual(["os.remove('a.txt')"])
++  })
++})
+diff --git a/packages/core/test/permission.test.ts b/packages/core/test/permission.test.ts
+index 9bb3e455..a4428dc8 100644
+--- a/packages/core/test/permission.test.ts
++++ b/packages/core/test/permission.test.ts
+@@ -21,7 +21,8 @@ import { Project } from "@opencode/core/project"
+ import { ProjectTable } from "@opencode/core/project/sql"
+ import { AbsolutePath } from "@opencode/core/schema"
+ import { Session } from "@opencode/core/session"
+-import { SessionTable } from "@opencode/core/session/sql"
++import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
++import { SessionMessage } from "@opencode/schema/session-message"
+ import { SessionStore } from "@opencode/core/session/store"
+ import { ShellParse } from "@opencode/core/shell/parse"
+ import { Tool } from "@opencode/core/tool"
+@@ -1203,10 +1204,10 @@ describe("shell scanner permission impact", () => {
+     {
+       name: "PowerShell .NET method invocation",
+       shell: "pwsh",
+-      command: '[IO.File]::Delete("C:\\victim")',
+-      approved: ["[IO.File]::Delete(*"],
+-      exact: ['[IO.File]::Delete("C:\\victim")'],
+-      denied: "*Delete(*",
++      command: '[IO.File]::Copy("C:\\victim")',
++      approved: ["[IO.File]::Copy(*"],
++      exact: ['[IO.File]::Copy("C:\\victim")'],
++      denied: "*Copy(*",
+       savedEffect: ["allow", "allow"],
+       exactEffect: ["allow", "allow"],
+       deniedEffect: ["deny", "deny"],
+@@ -1337,8 +1338,8 @@ describe("shell scanner permission impact", () => {
+     {
+       name: "PowerShell method prefix",
+       shell: "pwsh",
+-      command: '[IO.File]::Delete("C:\\first")',
+-      grants: [["[IO.File]::Delete(*"], ["[IO.File]::Delete(*"]],
++      command: '[IO.File]::Copy("C:\\first")',
++      grants: [["[IO.File]::Copy(*"], ["[IO.File]::Copy(*"]],
+       repeat: [
+         ["allow", "allow"],
+         ["allow", "allow"],
+@@ -1397,6 +1398,62 @@ describe("shell scanner permission impact", () => {
+     )
+   }
+ 
++  const userMessage = (text: string, sessionID = "ses_test", id = "msg_order") =>
++    Effect.gen(function* () {
++      const { db } = yield* Database.Service
++      yield* db
++        .insert(SessionMessageTable)
++        .values({
++          id: SessionMessage.ID.make(id),
++          session_id: Session.ID.make(sessionID),
++          type: "user",
++          seq: id.length,
++          time_created: 1,
++          time_updated: 1,
++          data: { time: { created: 1 }, text } as never,
++        })
++        .run()
++        .pipe(Effect.orDie)
++    })
++  const remove = { action: "shell", resources: ["rm a.txt"], save: ["rm *"] }
++
++  it.live("MoruDesk: a delete always asks, whatever is allowed or saved", () =>
++    Effect.gen(function* () {
++      yield* setup([{ action: "*", resource: "*", effect: "allow" }])
++      yield* userMessage("표를 만들어줘")
++      const saved = yield* PermissionSaved.Service
++      yield* saved.add({ projectID: Project.ID.global, action: "shell", resources: ["*"] })
++      const { service, fiber, request } = yield* waitForRequest(remove)
++      expect(request.metadata).toEqual({ required: true, deleting: ["rm a.txt"] })
++      expect(request.save).toBeUndefined()
++      yield* service.reply({ requestID: request.id, reply: "once" })
++      yield* Fiber.join(fiber)
++
++      const script = { action: "shell", resources: ["python a.py"], metadata: { deletes: ["os.remove(x)"] } }
++      expect((yield* service.ask(assertion({ ...script, id: undefined }))).effect).toBe("ask")
++      const patch = { action: "edit", resources: ["a.txt"], metadata: { files: [{ file: "a.txt", status: "deleted" }] } }
++      expect((yield* service.ask(assertion({ ...patch, id: undefined }))).effect).toBe("ask")
++      expect((yield* service.ask(assertion({ action: "shell", resources: ["ls"], id: undefined }))).effect).toBe("allow")
++    }),
++  )
++
++  it.live("MoruDesk: a delete the user's latest message ordered follows the usual rules", () =>
++    Effect.gen(function* () {
++      yield* setup([{ action: "shell", resource: "*", effect: "ask" }])
++      yield* userMessage("a.txt 지워줘")
++      const { service, fiber, request } = yield* waitForRequest(remove)
++      expect(request.metadata).toEqual({ ordered: true })
++      yield* service.reply({ requestID: request.id, reply: "once" })
++      yield* Fiber.join(fiber)
++      yield* setRules([{ action: "*", resource: "*", effect: "allow" }])
++      expect((yield* service.ask(assertion({ ...remove, id: undefined }))).effect).toBe("allow")
++      expect((yield* service.ask(assertion({ ...remove, resources: ["rm b.txt"], id: undefined }))).effect).toBe("ask")
++      // A newer message replaces the order.
++      yield* userMessage("이제 요약해줘", "ses_test", "msg_order_newer")
++      expect((yield* service.ask(assertion({ ...remove, id: undefined }))).effect).toBe("ask")
++    }),
++  )
++
+   it.live("experimental.tool.auto deny requires a fresh decision and cannot be saved or auto-settled", () =>
+     Effect.gen(function* () {
+       yield* setup([
+diff --git a/packages/core/test/plugin/plan.test.ts b/packages/core/test/plugin/plan.test.ts
+index dbbdb4ce..cdb47c17 100644
+--- a/packages/core/test/plugin/plan.test.ts
++++ b/packages/core/test/plugin/plan.test.ts
+@@ -118,13 +118,10 @@ describe("plan plugin mutations", () => {
+     }),
+   )
+ 
+-  it.effect("allows external directories without asking", () =>
++  it.effect("asks about external directories", () =>
+     Effect.gen(function* () {
+       const { planAgent } = yield* run()
+-      expect(
+-        Permission.evaluate("external_directory", path.join(planDirectory, "*"), planAgent.permissions).effect,
+-      ).toBe("allow")
+-      expect(Permission.evaluate("external_directory", "/outside/*", planAgent.permissions).effect).toBe("allow")
++      expect(Permission.evaluate("external_directory", "/outside/*", planAgent.permissions).effect).toBe("ask")
+     }),
+   )
+ 
+diff --git a/packages/schema/src/agent.ts b/packages/schema/src/agent.ts
+index 4e32c777..d1549833 100644
+--- a/packages/schema/src/agent.ts
++++ b/packages/schema/src/agent.ts
+@@ -54,6 +54,11 @@ export const Info = Schema.Struct({
+           hidden: false,
+           permissions: [
+             { action: "*", resource: "*", effect: "allow" },
++            // MoruDesk: the approval modes promise a question before these. The server has to ask, and the app answers
++            // for the user what the chosen mode runs on its own (app/src/session/requests/multicode-mode.ts).
++            { action: "edit", resource: "*", effect: "ask" },
++            { action: "shell", resource: "*", effect: "ask" },
++            { action: "external_directory", resource: "*", effect: "ask" },
+             { action: "read", resource: "*.env", effect: "ask" },
+             { action: "read", resource: "*.env.*", effect: "ask" },
+             { action: "read", resource: "*.env.example", effect: "allow" },
