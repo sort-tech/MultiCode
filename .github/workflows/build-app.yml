@@ -63,7 +63,7 @@ jobs:
 
       - name: Test the Python tools
         run: |
-          pip install --quiet pandas==3.1.2 pyarrow==26.0.1 python-calamine==0.10.0 openpyxl==3.1.5 xlrd==2.0.2 charset-normalizer==3.5.3 matplotlib==3.11.2 seaborn==0.13.2 lxml
+          pip install --quiet pandas==3.1.2 pyarrow==26.0.1 python-calamine==0.10.0 openpyxl==3.1.5 python-docx==1.2.0 python-hwpx==7.3.1 xlrd==2.0.2 charset-normalizer==3.5.3 matplotlib==3.11.2 seaborn==0.13.2 lxml
           python -m unittest discover -s tests -v
 
   windows-x64:

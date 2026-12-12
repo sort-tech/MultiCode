@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 18:55:23 +0900
+Subject: [PATCH] MoruDesk: PowerShell answers in UTF-8, so Korean file names
+ are not broken
+
+---
+ packages/core/src/shell/select.ts       |  6 +++++-
+ packages/core/test/machine-path.test.ts | 10 +++++++++-
+ packages/core/test/shell.test.ts        |  3 ++-
+ 3 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/packages/core/src/shell/select.ts b/packages/core/src/shell/select.ts
+index 985a6935..30e9460c 100644
+--- a/packages/core/src/shell/select.ts
++++ b/packages/core/src/shell/select.ts
+@@ -170,10 +170,14 @@ function info(file: string, options?: Options, bin?: string): Item {
+   }
+ }
+ 
++// MoruDesk: Windows PowerShell writes its own output in the PC's code page (CP949 on a Korean PC) while the app reads
++// UTF-8, so `Get-ChildItem` showed Korean file names as `����.csv`. This also covers text piped to and from programs.
++const PS_UTF8 = "try { [Console]::OutputEncoding = $OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; "
++
+ export function args(file: string, command: string) {
+   const n = name(file)
+   if (n === "cmd") return ["/c", command]
+-  if (ps(file)) return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command]
++  if (ps(file)) return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", PS_UTF8 + command]
+   // zsh aborts the whole line on an unmatched glob; pass it through literally as bash does.
+   if (n === "zsh") return ["+o", "nomatch", "-c", command]
+   return ["-c", command]
+diff --git a/packages/core/test/machine-path.test.ts b/packages/core/test/machine-path.test.ts
+index 775f84b4..24b27e41 100644
+--- a/packages/core/test/machine-path.test.ts
++++ b/packages/core/test/machine-path.test.ts
+@@ -1093,7 +1093,15 @@ on.effect("runs a command on a Windows machine under its PowerShell from a POSIX
+       yield* worker.runs[0].exit(0)
+ 
+       expect(yield* Fiber.join(running)).toMatchObject({ status: "completed", output: { exitCode: 0 } })
+-      expect(worker.runs[0].argv).toEqual(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command])
++      expect(worker.runs[0].argv).toEqual([
++        "pwsh",
++        "-NoLogo",
++        "-NoProfile",
++        "-NonInteractive",
++        "-Command",
++        expect.stringMatching(/OutputEncoding/),
++      ])
++      expect(worker.runs[0].argv.at(-1)?.endsWith(command)).toBe(true)
+       expect(worker.runs[0].cwd).toBe("C:\\work")
+       const external = tools.assertions.filter((entry) => entry.action === "external_directory")
+       expect(external.flatMap((entry) => entry.resources)).toEqual(["win:C:/work/*", "win:C:/work/sub/*"])
+diff --git a/packages/core/test/shell.test.ts b/packages/core/test/shell.test.ts
+index 83ef0231..efba5ef4 100644
+--- a/packages/core/test/shell.test.ts
++++ b/packages/core/test/shell.test.ts
+@@ -63,7 +63,8 @@ describe("shell", () => {
+         "-NoProfile",
+         "-NonInteractive",
+         "-Command",
+-        "Write-Output hi",
++        // PowerShell answers in the PC's code page unless it is told to use UTF-8 first.
++        "try { [Console]::OutputEncoding = $OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}; Write-Output hi",
+       ])
+   })
+ 

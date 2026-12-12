@@ -138,6 +138,27 @@ class Data(unittest.TestCase):
         self.assertEqual(ax.get_xticklabels()[0].get_rotation(), 45)   # 겹치던 달 이름은 기울인다
         self.assertEqual(ax.yaxis.get_major_formatter()(12_000_000), "12,000,000")
 
+    def test_chart_of_rows_not_added_up_is_refused(self):
+        # 월별 매출을 물었는데 첫 숫자 열(수량)을 200행 그대로 꺾은선으로 그린 일이 있다
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        days = list(self.pd.to_datetime([f"2026-01-{d:02}" for d in range(1, 11)] * 2))
+        for draw in (lambda ax: ax.plot(sorted(days), range(20)), lambda ax: ax.bar(["서울", "부산", "서울"], [1, 2, 3]),
+                     lambda ax: ax.barh(["서울", "부산", "서울"], [1, 2, 3])):
+            fig, ax = plt.subplots()
+            draw(ax)
+            with self.assertRaisesRegex(ValueError, "합치지 않은 원본 행"):
+                self.mc.save_chart(fig, Path(self.dir.name) / "x.png")
+        for draw in (lambda ax: [ax.bar(["서울", "부산"], [1, 2]), ax.bar(["서울", "부산"], [3, 4], bottom=[1, 2])],
+                     lambda ax: [ax.plot(days[:10], range(10)), ax.plot(days[:10], range(10)), ax.axvline(days[3])],
+                     lambda ax: ax.plot(days, range(20), "o", linestyle="None"), lambda ax: ax.hist([1, 1, 2, 3, 3, 3]),
+                     lambda ax: ax.pie([1, 2, 3])):
+            fig, ax = plt.subplots()
+            draw(ax)
+            quiet(self.mc.save_chart, fig, Path(self.dir.name) / "y.png")
+        plt.close("all")
+
     def test_show_keeps_the_numbers_readable(self):
         df = self.pd.DataFrame({"코드": ["00123", "00124"], "연도": [2026, 2026], "금액": [17556000, -300], "비율": [12.5, None]})
         _, said = quiet(self.mc.show, df)
@@ -181,6 +202,56 @@ class Data(unittest.TestCase):
         broken.write_bytes(b"\x01\x02\x00\x03" * 50)
         with self.assertRaises(Exception):
             quiet(self.mc.read, broken)
+
+
+class Compare(unittest.TestCase):
+    OLD = ["제1조(목적) 이 규정은 사용료를 정한다.", "제2조(사용료) 야적장 사용료는 월 1,250원으로 한다.", "제3조(비밀) 비밀을 지킨다.", "제4조(시행) 바로 시행한다."]
+    NEW = ["제1조(목적) 이 규정은  사용료를 정한다.", "제2조(사용료) 야적장 사용료는 월 1,380원으로 한다.", "제4조(시행) 바로 시행한다.", "제5조(납부) 전자 납부를 할 수 있다."]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mc = load("mc_compare", ROOT / "config/skills/data-analysis/mc_compare.py")
+        load("mc_data", ROOT / "config/skills/data-analysis/mc_data.py")
+
+    def test_finds_every_change(self):
+        rows, spaces = self.mc.compare(self.OLD, self.NEW)
+        self.assertEqual([r[0] for r in rows], ["변경", "삭제", "추가"])
+        self.assertEqual(spaces, 1)
+        self.assertEqual(self.mc.mark(*rows[0][1:])[1], "제2조(사용료) 야적장 사용료는 월 **1,380원으로** 한다.")
+
+    def test_old_and_new_by_file_name(self):
+        for a, b in (("규정_2025.hwpx", "규정_2026.hwpx"), ("규정(구).docx", "규정(신).docx"), ("안_개정전.pdf", "안_개정후.pdf"), ("보고서.docx", "보고서_최종.docx")):
+            self.assertEqual(self.mc.order(a, b)[:2], (a, b))
+            self.assertEqual(self.mc.order(b, a)[:2], (a, b))
+        self.assertEqual(self.mc.order("신규계약.docx", "구매계약.docx"), ("신규계약.docx", "구매계약.docx", "준 차례"))
+
+    def test_pdf_lines_cut_at_the_page_width(self):
+        text = ["2. 사용 신청 기준: 신청일부터 11일 안에 처리하고 결과를 서면으로 알린", "다.", "- 1 -", "제3조(비밀) 비밀을 지킨다."]
+        self.assertEqual(self.mc._join(text), [text[0] + " 다.", text[3]])
+
+    def test_documents_and_saved_tables(self):
+        from docx import Document
+        from hwpx import HwpxDocument
+        with tempfile.TemporaryDirectory() as d:
+            old, new = Path(d, "규정_2025.docx"), Path(d, "규정_2026.hwpx")
+            doc = Document()
+            for line in self.OLD:
+                doc.add_paragraph(line)
+            t = doc.add_table(1, 2)
+            t.cell(0, 0).text, t.cell(0, 1).text = "창고", "1,800"
+            doc.save(old)
+            doc = HwpxDocument.new()
+            for line in self.NEW:
+                doc.add_paragraph(line)
+            t = doc.add_table(1, 2)
+            t.cell(0, 0).text, t.cell(0, 1).text = "창고", "1,950"
+            doc.save(str(new))
+            for ext in ("docx", "xlsx", "hwpx"):
+                out = Path(d, "generated", "대조표." + ext)
+                _, said = quiet(self.mc.main, [f'"{new}"', str(old), "--save", str(out)])
+                self.assertIn("바뀐 곳: 모두 4곳 (변경 2, 삭제 1, 추가 1)", said)
+                self.assertIn("창고 \\| **1,800** | 창고 \\| **1,950**", said)
+                self.assertTrue(any("1,380원으로 한다." in line for line in self.mc.lines_of(out)), ext)
 
 
 class Media(unittest.TestCase):
@@ -296,6 +367,24 @@ class Startup(unittest.TestCase):
         self.assertIn("700 00123", out)
         self.assertIn("앞의 0", err)
         self.assertEqual(err.count("시트가 2개 있습니다: 주문, 품목 & 단가"), 1)
+
+    def test_plain_savefig_gets_the_same_chart_checks(self):
+        (self.home / "매출.csv").write_text("지역,수량,금액\n서울,1,20000000\n부산,2,30000000\n서울,3,40000000\n", encoding="utf-8")
+        out, _ = self.run_script(
+            "import mc_data as mc, matplotlib.pyplot as plt\ndf = mc.read('매출.csv')\n"
+            "for save in (lambda f: f.savefig('a.png'), lambda f: plt.savefig('a.png')):\n"
+            "    fig, ax = plt.subplots(); ax.bar(df['지역'], df['수량'])\n"
+            "    try: save(fig)\n"
+            "    except ValueError as e: print(e)\n"
+            "t = df.groupby('지역', as_index=False)['금액'].sum()\n"
+            "fig, ax = plt.subplots(); ax.bar(t['지역'], t['금액']); fig.subplots_adjust(left=0.01); fig.savefig('b.png')\n"
+            "print('왼쪽', plt.imread('b.png')[:, :3, :3].min())\n"
+            "print(ax.yaxis.get_major_formatter()(12_000_000))")
+        self.assertEqual(out.count("매출.csv: 지역, 수량, 금액"), 2)
+        self.assertFalse((self.home / "a.png").exists())
+        self.assertTrue((self.home / "b.png").is_file())
+        self.assertIn("12,000,000", out)
+        self.assertIn("왼쪽 1.0", out)   # 길어진 눈금 글자가 왼쪽 끝에서 잘리지 않는다
 
     def test_missing_file_still_fails_as_usual(self):
         out, _ = self.run_script("import pandas as pd\nfor f in (pd.read_csv, pd.read_excel):\n    try: f('none.xlsx')\n    except FileNotFoundError: print('ok')")

@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 17:13:14 +0900
+Subject: [PATCH] MoruDesk: six office task cards on the new-session screen,
+ and no video button
+
+---
+ packages/app/src/composer/composer.tsx        |  3 +-
+ .../app/src/composer/editor/interaction.ts    |  7 --
+ packages/app/src/new-session/task-cards.tsx   | 73 +++++--------------
+ packages/app/src/runtime/i18n/en.ts           | 31 ++++----
+ packages/app/src/runtime/i18n/ko.ts           | 31 ++++----
+ .../timeline/multicode-command.test.ts        |  7 ++
+ 6 files changed, 54 insertions(+), 98 deletions(-)
+
+diff --git a/packages/app/src/composer/composer.tsx b/packages/app/src/composer/composer.tsx
+index 89d6621b..39559711 100644
+--- a/packages/app/src/composer/composer.tsx
++++ b/packages/app/src/composer/composer.tsx
+@@ -265,10 +265,9 @@ function ComposerFooter(props: {
+   )
+ }
+ 
+-// MultiCode: one-click starts for the gateway's image and video commands, shown when the server has them.
++// MultiCode: a one-click start for the gateway's image command, shown when the server has it.
+ const MEDIA_COMMANDS = [
+   { name: "image", icon: "outline-photo", label: "multicode.composer.image" },
+-  { name: "video", icon: "outline-video", label: "multicode.composer.video" },
+ ] as const
+ 
+ function ComposerMediaActions(props: { model: ComposerModel; disabled?: boolean }) {
+diff --git a/packages/app/src/composer/editor/interaction.ts b/packages/app/src/composer/editor/interaction.ts
+index 00539721..764c85c9 100644
+--- a/packages/app/src/composer/editor/interaction.ts
++++ b/packages/app/src/composer/editor/interaction.ts
+@@ -870,13 +870,6 @@ export function createComposerEditor(input: {
+       dispatch(DRAFT_EDITED)
+       restoreFocus(text.length)
+     },
+-    /** MultiCode: replace the draft with a ready-made request from a home task card and focus the editor. */
+-    fillText(text: string) {
+-      draft.setText(text)
+-      dispatch({ type: "popover.close" })
+-      dispatch(DRAFT_EDITED)
+-      restoreFocus(text.length)
+-    },
+     /** MultiCode: true while nothing has been typed or attached. */
+     isBlank() {
+       return draft.state.prompt.every((part) => !("content" in part) || part.content.trim().length === 0)
+diff --git a/packages/app/src/new-session/task-cards.tsx b/packages/app/src/new-session/task-cards.tsx
+index ddbea407..1fcff37b 100644
+--- a/packages/app/src/new-session/task-cards.tsx
++++ b/packages/app/src/new-session/task-cards.tsx
+@@ -2,55 +2,31 @@ import { For, Show, createMemo } from "solid-js"
+ import type { ComposerModel } from "@/composer/model"
+ import { useLanguage } from "@/runtime/i18n/language"
+ 
+-// MultiCode: one-click task cards under the new-session composer.
+-// A card either starts a slash command (shown only when this PC has that command) or fills the composer with a
+-// ready request whose [대괄호] part the user replaces. Nothing is sent until the user presses Enter.
+-type TaskCard = {
+-  id: string
+-  icon: string
+-  group: "special" | "docs"
+-  command?: string
+-  template?: string
+-}
+-
+-const CARDS: TaskCard[] = [
+-  { id: "voice", icon: "🔊", group: "special", command: "voice" },
+-  {
+-    id: "chart",
+-    icon: "📊",
+-    group: "special",
+-    template:
+-      "아래 표로 증감률을 계산해 표로 보여 주고, 막대그래프를 HTML 파일 하나(외부 라이브러리 없이 SVG)로 만들어 generated 폴더에 저장해 주세요.\n표:\n[예: 월별 매출 표를 복사해 붙여 넣으세요]",
+-  },
+-  { id: "image", icon: "🖼️", group: "special", command: "image" },
+-  { id: "video", icon: "🎬", group: "special", command: "video" },
+-  { id: "ppt", icon: "📑", group: "docs", command: "ppt" },
+-  { id: "word", icon: "📝", group: "docs", command: "word" },
+-  { id: "excel", icon: "📈", group: "docs", command: "excel" },
+-]
++// MoruDesk: one-click office tasks under the new-session composer. A card puts its slash command in the composer and is
++// shown only when this PC has that command. Nothing is sent until the user presses Enter.
++const CARDS = [
++  { id: "hwp", icon: "📄" },
++  { id: "summarize", icon: "📋" },
++  { id: "polish", icon: "✍️" },
++  { id: "excel", icon: "📊" },
++  { id: "compare", icon: "🔍" },
++  { id: "translate", icon: "🌐" },
++] as const
+ 
+ export function NewSessionTaskCards(props: { composer: ComposerModel }) {
+   const language = useLanguage()
+   const available = createMemo(() => {
+     const names = new Set(props.composer.serverCommands ?? [])
+ 
+-    return CARDS.filter((card) => !card.command || names.has(card.command))
++    return CARDS.filter((card) => names.has(card.id))
+   })
+-  const special = () => available().filter((card) => card.group === "special")
+-  const docs = () => available().filter((card) => card.group === "docs")
+-
+-  const start = (card: TaskCard) => {
+-    if (card.command) return props.composer.startCommand(card.command)
+-    const text = card.template ?? ""
+-    props.composer.fillText(text)
+-  }
+ 
+-  const Card = (card: TaskCard) => (
++  const Card = (card: (typeof CARDS)[number]) => (
+     <button
+       type="button"
+       data-action={`task-card-${card.id}`}
+       onMouseDown={(event: MouseEvent) => event.preventDefault()}
+-      onClick={() => start(card)}
++      onClick={() => props.composer.startCommand(card.id)}
+       class="group flex min-h-[64px] min-w-0 flex-col items-start gap-1 rounded-[10px] border border-v2-border-border-base bg-v2-background-bg-base px-3 py-2.5 text-start transition-[background-color,border-color] hover:border-v2-border-border-strong hover:bg-v2-overlay-simple-overlay-hover focus-visible:outline-2 focus-visible:outline-v2-text-text-accent"
+     >
+       <span class="flex items-center gap-1.5 text-[13px] font-[530] text-v2-text-text-base">
+@@ -66,25 +42,12 @@ export function NewSessionTaskCards(props: { composer: ComposerModel }) {
+   )
+ 
+   return (
+-    <Show when={props.composer.isBlank()}>
++    <Show when={props.composer.isBlank() && available().length > 0}>
+       <div data-component="multicode-task-cards" class="flex flex-col gap-2 px-1 pt-1">
+-        <Show when={special().length > 0}>
+-          <div
+-            class="grid gap-2"
+-            style={{ "grid-template-columns": `repeat(auto-fit, minmax(${special().length > 4 ? 140 : 160}px, 1fr))` }}
+-          >
+-            <For each={special()}>{(card) => Card(card)}</For>
+-          </div>
+-        </Show>
+-        <Show when={docs().length > 0}>
+-          <div class="flex items-center gap-2 pt-1 text-[12px] text-v2-text-text-faint">
+-            <span>{language.t("multicode.card.docs.divider")}</span>
+-            <span class="h-px flex-1 bg-v2-border-border-base" />
+-          </div>
+-          <div class="grid grid-cols-3 gap-2">
+-            <For each={docs()}>{(card) => Card(card)}</For>
+-          </div>
+-        </Show>
++        <div class="grid grid-cols-3 gap-2">
++          <For each={available()}>{(card) => Card(card)}</For>
++        </div>
++        <p class="text-center text-[12px] text-v2-text-text-faint">{language.t("multicode.card.notice")}</p>
+       </div>
+     </Show>
+   )
+diff --git a/packages/app/src/runtime/i18n/en.ts b/packages/app/src/runtime/i18n/en.ts
+index db5b7989..3e26bcbc 100644
+--- a/packages/app/src/runtime/i18n/en.ts
++++ b/packages/app/src/runtime/i18n/en.ts
+@@ -465,7 +465,7 @@ export const dict = {
+   "multicode.gateway.saved": "Gateway settings saved",
+   "multicode.gateway.missing": "No {{provider}} provider in the global config yet. Saving adds its address.",
+   "multicode.media.title": "Images, video and speech",
+-  "multicode.media.description": "Connects the gateway's image, video and speech models to /image, /video, /voice and the task cards. They use the gateway address and API key above.",
++  "multicode.media.description": "Connects the gateway's image, video and speech models to /image, /video and /voice. They use the gateway address and API key above.",
+   "multicode.media.image": "Image model",
+   "multicode.media.video": "Video model",
+   "multicode.media.speech": "Speech model",
+@@ -478,7 +478,6 @@ export const dict = {
+   "multicode.media.saved": "Image, video and speech settings saved",
+   "multicode.media.missing": "The media tools are not installed. Run the MoruDesk install script to add them.",
+   "multicode.composer.image": "Create image",
+-  "multicode.composer.video": "Create video",
+   "multicode.mode.title": "Choose mode",
+   "multicode.mode.manual": "Ask first",
+   "multicode.mode.acceptEdits": "Accept edits",
+@@ -497,23 +496,21 @@ export const dict = {
+   "multicode.effort.high": "High",
+   "multicode.effort.xhigh": "Extra high",
+   "multicode.effort.max": "Max",
+-  "multicode.card.voice.title": "Make speech",
+-  "multicode.card.voice.description": "Text → mp3",
+-  "multicode.card.chart.title": "Table → chart",
+-  "multicode.card.chart.description": "Math + chart",
+-  "multicode.card.image.title": "Make an image",
+-  "multicode.card.image.description": "Idea → picture",
+-  "multicode.card.video.title": "Make a video",
+-  "multicode.card.video.description": "Idea → short clip",
+-  "multicode.card.ppt.title": "Slides",
+-  "multicode.card.ppt.description": "Make or edit PPT",
+-  "multicode.card.word.title": "Word document",
+-  "multicode.card.word.description": "Report drafts",
+-  "multicode.card.excel.title": "Excel",
+-  "multicode.card.excel.description": "Tidy and calculate",
++  "multicode.card.hwp.title": "Hangul document",
++  "multicode.card.hwp.description": "Key points → .hwpx draft",
++  "multicode.card.summarize.title": "Summarize",
++  "multicode.card.summarize.description": "Long file or text → key points",
++  "multicode.card.polish.title": "Polish writing",
++  "multicode.card.polish.description": "Official tone, reply drafts",
++  "multicode.card.excel.title": "Excel and charts",
++  "multicode.card.excel.description": "Tidy, calculate, chart",
++  "multicode.card.compare.title": "Compare documents",
++  "multicode.card.compare.description": "What changed between two files",
++  "multicode.card.translate.title": "Translate",
++  "multicode.card.translate.description": "Work documents, Korean ↔ English",
++  "multicode.card.notice": "Internal AI server only · Nothing is sent outside",
+   "multicode.sidebar.new": "New",
+   "multicode.sidebar.search": "Search",
+-  "multicode.card.docs.divider": "Documents too",
+   "prompt.action.attachFile": "Add files",
+ 
+   "prompt.toast.attachmentDuplicate.title": "This file has already been uploaded",
+diff --git a/packages/app/src/runtime/i18n/ko.ts b/packages/app/src/runtime/i18n/ko.ts
+index 9eda97dd..a4d2fa39 100644
+--- a/packages/app/src/runtime/i18n/ko.ts
++++ b/packages/app/src/runtime/i18n/ko.ts
+@@ -219,7 +219,7 @@ export const dict = {
+   "multicode.gateway.saved": "게이트웨이 설정을 저장했습니다",
+   "multicode.gateway.missing": "전역 설정에 {{provider}} 프로바이더가 아직 없습니다. 저장하면 주소가 추가됩니다.",
+   "multicode.media.title": "이미지·영상·음성",
+-  "multicode.media.description": "게이트웨이의 이미지·영상·음성 모델을 /image, /video, /voice 와 작업 카드에 연결합니다. 주소와 API 키는 위의 LiteLLM 게이트웨이 것을 같이 씁니다.",
++  "multicode.media.description": "게이트웨이의 이미지·영상·음성 모델을 /image, /video, /voice 명령에 연결합니다. 주소와 API 키는 위의 LiteLLM 게이트웨이 것을 같이 씁니다.",
+   "multicode.media.image": "이미지 모델",
+   "multicode.media.video": "영상 모델",
+   "multicode.media.speech": "음성 모델",
+@@ -232,7 +232,6 @@ export const dict = {
+   "multicode.media.saved": "이미지·영상·음성 설정을 저장했습니다",
+   "multicode.media.missing": "이미지·영상·음성 도구(media)가 설치되어 있지 않습니다. MoruDesk 설치 스크립트를 실행하면 추가됩니다.",
+   "multicode.composer.image": "이미지 만들기",
+-  "multicode.composer.video": "영상 만들기",
+   "multicode.mode.title": "모드 선택",
+   "multicode.mode.manual": "수동",
+   "multicode.mode.acceptEdits": "편집 수락",
+@@ -251,23 +250,21 @@ export const dict = {
+   "multicode.effort.high": "높음",
+   "multicode.effort.xhigh": "매우 높음",
+   "multicode.effort.max": "최대",
+-  "multicode.card.voice.title": "음성 만들기",
+-  "multicode.card.voice.description": "글 → mp3",
+-  "multicode.card.chart.title": "표 → 그래프",
+-  "multicode.card.chart.description": "계산 + 그래프",
+-  "multicode.card.image.title": "이미지 만들기",
+-  "multicode.card.image.description": "설명 → 그림",
+-  "multicode.card.video.title": "영상 만들기",
+-  "multicode.card.video.description": "설명 → 짧은 영상",
+-  "multicode.card.ppt.title": "발표자료",
+-  "multicode.card.ppt.description": "PPT 만들기·고치기",
+-  "multicode.card.word.title": "워드 문서",
+-  "multicode.card.word.description": "보고서·공문 초안",
+-  "multicode.card.excel.title": "엑셀",
+-  "multicode.card.excel.description": "표 정리·계산",
++  "multicode.card.hwp.title": "한글 공문·보고서",
++  "multicode.card.hwp.description": "요지 → .hwpx 초안",
++  "multicode.card.summarize.title": "문서 요약",
++  "multicode.card.summarize.description": "긴 파일·글 → 핵심 정리",
++  "multicode.card.polish.title": "문장 다듬기",
++  "multicode.card.polish.description": "공문체 교정·회신 초안",
++  "multicode.card.excel.title": "엑셀·차트",
++  "multicode.card.excel.description": "표 정리·계산·그래프",
++  "multicode.card.compare.title": "문서 비교",
++  "multicode.card.compare.description": "두 파일 바뀐 점 정리",
++  "multicode.card.translate.title": "영문 번역",
++  "multicode.card.translate.description": "업무 문서 한↔영",
++  "multicode.card.notice": "사내 AI 서버 전용 · 입력한 내용은 외부로 전송되지 않습니다",
+   "multicode.sidebar.new": "새로 만들기",
+   "multicode.sidebar.search": "검색",
+-  "multicode.card.docs.divider": "문서 작업도 돼요",
+   "prompt.action.attachFile": "파일 추가",
+   "prompt.toast.attachmentDuplicate.title": "이 파일은 이미 업로드되었습니다",
+   "prompt.toast.uploading.percent": "{{percent}}%",
+diff --git a/packages/app/src/session/timeline/multicode-command.test.ts b/packages/app/src/session/timeline/multicode-command.test.ts
+index 99254449..87773e41 100644
+--- a/packages/app/src/session/timeline/multicode-command.test.ts
++++ b/packages/app/src/session/timeline/multicode-command.test.ts
+@@ -14,6 +14,13 @@ describe("parseMultiCodeCommand", () => {
+     expect(parseMultiCodeCommand('<multicode-instructions command="review">x</multicode-instructions>')).toBe("/review")
+   })
+ 
++  // The compare command carries a code block of its own.
++  test("hides instructions that contain a code block", () => {
++    const text =
++      '<multicode-instructions command="compare">\n1. 비교한다\n```python\nprint(f"<{n}>")\n```\n</multicode-instructions>\n\n구.hwpx 신.hwpx'
++    expect(parseMultiCodeCommand(text)).toBe("/compare 구.hwpx 신.hwpx")
++  })
++
+   test("leaves other messages alone", () => {
+     expect(parseMultiCodeCommand("안녕하세요")).toBeUndefined()
+   })

@@ -79,6 +79,7 @@ def count_rows(path):
 # ---------------------------------------------------------------- 읽기
 
 _unchecked = {}   # 스크립트가 읽은 표에 있는 합계 행 {파일 이름: [적힌 말]}. 빼거나 확인하면 비운다
+_columns = {}     # 스크립트가 읽은 표의 열 {파일 이름: [열 이름]}. 엉뚱한 열을 그렸을 때 알려 준다
 
 
 @atexit.register
@@ -102,6 +103,7 @@ def read(path, sheet=0, header=0, usecols=None, nrows=None, **kw) -> pd.DataFram
             if words:
                 _unchecked[Path(path).name] = words
     if sys._getframe(1).f_globals.get("__name__") == "__main__" and not isinstance(out, dict):
+        _columns[Path(path).name] = [str(c) for c in out.columns]
         _say_other_sheets(Path(path), sheet)
     return out
 
@@ -607,11 +609,36 @@ def chart_style():
     return name
 
 
+def _same_place_twice(ax):
+    """한 선이나 한 막대 묶음에서 같은 자리에 값이 여러 번 나오나. 묶어서 합치지 않은 원본 행을 그대로 그리면 그렇게 된다."""
+    for line in ax.lines:
+        if line.get_linestyle() in ("None", " ", "") or line.get_drawstyle() != "default":
+            continue
+        x = pd.Series(line.get_xdata(orig=False), dtype=float).dropna()
+        if len(x) >= 8 and x.duplicated().mean() >= 0.1:
+            return True
+    for bars in ax.containers:
+        flat = getattr(bars, "orientation", None) == "horizontal"
+        if not hasattr(bars, "patches"):
+            continue
+        spots = [(round(b.get_y(), 6), round(b.get_x(), 6)) if flat else (round(b.get_x(), 6), round(b.get_y(), 6)) for b in bars.patches]
+        if len(set(spots)) < len(spots):
+            return True
+    return False
+
+
 def _check_chart(fig):
-    """값 자리에 글자가 들어간 그래프는 막고, 겹친 눈금 글자와 1e7 같은 표기는 고친다."""
+    """값 자리에 글자가 들어간 그래프, 합치지 않은 원본 행을 그린 그래프는 막고, 겹친 눈금 글자와 1e7 같은 표기는 고친다."""
     from matplotlib.ticker import FuncFormatter, ScalarFormatter
 
     for ax in fig.axes:
+        if _same_place_twice(ax):
+            columns = "; ".join(f"{name}: {', '.join(c[:20])}" for name, c in _columns.items())
+            raise ValueError(
+                "같은 자리(같은 날짜나 같은 항목)에 값이 여러 개입니다. 묶어서 합치지 않은 원본 행을 그대로 그렸습니다. "
+                "먼저 합친 표를 만들고 그 표를 그리세요. 월별 예: t = df.groupby(mc.to_date(df['날짜']).dt.strftime('%Y-%m'))['금액'].sum().reset_index(). "
+                "값 열도 요청한 것인지 이름으로 확인하세요 (수량이 아니라 금액 등)." + (f" 파일의 열 → {columns}" if columns else "")
+            )
         x, y = ([str(k) for k in getattr(a.units, "_mapping", None) or []] for a in (ax.xaxis, ax.yaxis))
         for words, other in ((y, x), (x, y)):
             text_numbers = words and all(re.fullmatch(r"[\d,.()△▲₩￦원\s+-]+", w) for w in words)

@@ -1,0 +1,775 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yan <>
+Date: Sat, 12 Dec 2026 19:10:30 +0900
+Subject: [PATCH] MoruDesk: model errors in plain Korean, with a button that
+ opens the connection settings
+
+---
+ .../app/src/new-session/connect-notice.tsx    | 44 +++++++++++++++++++
+ packages/app/src/new-session/view.tsx         |  6 +++
+ packages/app/src/providers/connect/problem.ts | 20 +++++++++
+ packages/app/src/runtime/i18n/en.ts           | 18 ++++++++
+ packages/app/src/runtime/i18n/ko.ts           | 18 ++++++++
+ packages/app/src/session/composer/region.tsx  |  3 ++
+ .../src/session/composer/timeline-actions.ts  |  5 ++-
+ packages/session-ui/src/actions.ts            | 10 +++++
+ .../src/components/session-error.tsx          | 37 +++++++++++++++-
+ .../src/components/session-retry.tsx          | 20 +++++++--
+ .../session-ui/src/timeline-next/errors.ts    |  2 +
+ .../src/timeline-next/projection.ts           |  9 +++-
+ packages/session-ui/src/timeline-next/row.tsx |  7 ++-
+ .../session-ui/src/timeline/projection.ts     | 10 ++++-
+ .../src/timeline/provider-problem.test.ts     | 18 ++++++++
+ .../src/timeline/provider-problem.ts          | 28 ++++++++++++
+ .../src/timeline/rows-current.test.ts         | 15 +++++--
+ .../src/timeline/session-timeline-row.tsx     |  7 ++-
+ .../session-ui/src/timeline/timeline-row.ts   | 12 +++--
+ .../src/timeline/turn-phase-machine.test.ts   |  2 +-
+ .../src/timeline/turn-phase-machine.ts        | 17 ++++++-
+ 21 files changed, 288 insertions(+), 20 deletions(-)
+ create mode 100644 packages/app/src/new-session/connect-notice.tsx
+ create mode 100644 packages/app/src/providers/connect/problem.ts
+ create mode 100644 packages/session-ui/src/timeline/provider-problem.test.ts
+ create mode 100644 packages/session-ui/src/timeline/provider-problem.ts
+
+diff --git a/packages/app/src/new-session/connect-notice.tsx b/packages/app/src/new-session/connect-notice.tsx
+new file mode 100644
+index 00000000..a334123c
+--- /dev/null
++++ b/packages/app/src/new-session/connect-notice.tsx
+@@ -0,0 +1,44 @@
++import { Button } from "@opencode/ui/button"
++import { createMemo, createResource, onCleanup, Show } from "solid-js"
++import { useIntegrations } from "@/providers/catalog/integrations"
++import { useLanguage } from "@/runtime/i18n/language"
++import { useServerSDK } from "@/runtime/server/client"
++import { useSettingsDialog } from "@/settings/command"
++import { findGateway } from "@/settings/providers/gateway-model"
++
++// MoruDesk: shown under the composer only while the model in use is the gateway's and no key is saved for it, so the
++// first message does not have to fail to say so.
++export function NewSessionConnectNotice(props: { directory: string; providerID: string | undefined }) {
++  const language = useLanguage()
++  const sdk = useServerSDK()
++  const integrations = useIntegrations(() => props.directory)
++  const openSettings = useSettingsDialog("providers")
++
++  const [gateway, { refetch }] = createResource(async () => findGateway(await sdk.api.config.get()))
++  onCleanup(sdk.event.on("config.updated", () => void refetch()))
++
++  const missing = createMemo(() => {
++    const current = gateway.latest
++
++    if (!current || current.hasKey || !integrations.ready()) return false
++
++    if (props.providerID !== undefined && props.providerID !== current.providerID) return false
++
++    return !integrations.list().some((item) => item.id === current.providerID && item.connections.length > 0)
++  })
++
++  return (
++    <Show when={missing()}>
++      <div
++        role="status"
++        data-component="multicode-connect-notice"
++        class="flex items-center justify-between gap-3 rounded-[10px] border border-v2-border-border-base px-3 py-2 text-[13px] text-v2-text-text-base"
++      >
++        <span class="min-w-0">{language.t("multicode.connect.notice")}</span>
++        <Button type="button" variant="neutral" size="small" class="shrink-0" onClick={openSettings}>
++          {language.t("multicode.problem.settings")}
++        </Button>
++      </div>
++    </Show>
++  )
++}
+diff --git a/packages/app/src/new-session/view.tsx b/packages/app/src/new-session/view.tsx
+index 48df6ba9..558e6745 100644
+--- a/packages/app/src/new-session/view.tsx
++++ b/packages/app/src/new-session/view.tsx
+@@ -41,6 +41,7 @@ import { BaseBranchPicker } from "./workspace/selector"
+ import { NewSessionBrickBreaker } from "./brick-breaker"
+ import { NewSessionPinBoard } from "./pin-board"
+ import { MultiCodeWordmark } from "./multicode-wordmark"
++import { NewSessionConnectNotice } from "./connect-notice"
+ import { NewSessionTaskCards } from "./task-cards"
+ import {
+   createWordmarkState,
+@@ -88,6 +89,7 @@ export function NewSessionView(props: {
+       },
+     })
+ 
++  const sdk = useWorkspaceLocation()
+   let panel!: HTMLDivElement
+ 
+   return (
+@@ -126,6 +128,10 @@ export function NewSessionView(props: {
+               <Show when={props.project.empty()}>
+                 <PromptProjectAddButton controller={props.project} />
+               </Show>
++              <NewSessionConnectNotice
++                directory={sdk().directory}
++                providerID={props.composer.model.selection.current()?.provider.id}
++              />
+               <NewSessionTaskCards composer={props.composer} />
+             </div>
+           </div>
+diff --git a/packages/app/src/providers/connect/problem.ts b/packages/app/src/providers/connect/problem.ts
+new file mode 100644
+index 00000000..34ac92ba
+--- /dev/null
++++ b/packages/app/src/providers/connect/problem.ts
+@@ -0,0 +1,20 @@
++import type { SessionUserActions } from "@opencode/session-ui/actions"
++import { useLanguage } from "@/runtime/i18n/language"
++import { useSettingsDialog } from "@/settings/command"
++
++// Problems the person can fix in Settings > Providers: the gateway's address, its key, or the model list.
++const FIXED_IN_SETTINGS: ReadonlySet<string> = new Set(["unreachable", "key", "model"])
++
++/** MoruDesk: says in plain words why the model did not answer, with a button to the settings when those can fix it. */
++export function useProblemHelp(): NonNullable<SessionUserActions["explainProblem"]> {
++  const language = useLanguage()
++  const openSettings = useSettingsDialog("providers")
++
++  return (problem) => ({
++    title: language.t(`multicode.problem.${problem}.title`),
++    hint: language.t(`multicode.problem.${problem}.hint`),
++    action: FIXED_IN_SETTINGS.has(problem)
++      ? { label: language.t("multicode.problem.settings"), run: openSettings }
++      : undefined,
++  })
++}
+diff --git a/packages/app/src/runtime/i18n/en.ts b/packages/app/src/runtime/i18n/en.ts
+index 3e26bcbc..bddcb318 100644
+--- a/packages/app/src/runtime/i18n/en.ts
++++ b/packages/app/src/runtime/i18n/en.ts
+@@ -496,6 +496,24 @@ export const dict = {
+   "multicode.effort.high": "High",
+   "multicode.effort.xhigh": "Extra high",
+   "multicode.effort.max": "Max",
++  "multicode.problem.unreachable.title": "Can't reach the AI server.",
++  "multicode.problem.unreachable.hint": "Check its address and that this PC is on the office network.",
++  "multicode.problem.key.title": "The API key is missing or wrong.",
++  "multicode.problem.key.hint": "Enter the key again in Settings.",
++  "multicode.problem.model.title": "The selected model is not available.",
++  "multicode.problem.model.hint": "Pick another model under the composer, or check the connection settings.",
++  "multicode.problem.busy.title": "The AI server is busy.",
++  "multicode.problem.busy.hint": "Send it again in a moment.",
++  "multicode.problem.slow.title": "The AI server took too long to answer.",
++  "multicode.problem.slow.hint": "Send it again in a moment.",
++  "multicode.problem.server.title": "The AI server had a problem.",
++  "multicode.problem.server.hint": "If it happens again, tell the person who runs it.",
++  "multicode.problem.quota.title": "The AI usage limit is used up.",
++  "multicode.problem.quota.hint": "Ask the person who runs the server.",
++  "multicode.problem.other.title": "Something went wrong before an answer came.",
++  "multicode.problem.other.hint": "If it happens again, send the text below to the person who runs the server.",
++  "multicode.problem.settings": "Open connection settings",
++  "multicode.connect.notice": "No AI model is connected yet. Enter the API key to start.",
+   "multicode.card.hwp.title": "Hangul document",
+   "multicode.card.hwp.description": "Key points → .hwpx draft",
+   "multicode.card.summarize.title": "Summarize",
+diff --git a/packages/app/src/runtime/i18n/ko.ts b/packages/app/src/runtime/i18n/ko.ts
+index a4d2fa39..b9164f68 100644
+--- a/packages/app/src/runtime/i18n/ko.ts
++++ b/packages/app/src/runtime/i18n/ko.ts
+@@ -250,6 +250,24 @@ export const dict = {
+   "multicode.effort.high": "높음",
+   "multicode.effort.xhigh": "매우 높음",
+   "multicode.effort.max": "최대",
++  "multicode.problem.unreachable.title": "AI 서버에 연결할 수 없습니다.",
++  "multicode.problem.unreachable.hint": "서버 주소가 맞는지, 사내망에 연결되어 있는지 확인해 주세요.",
++  "multicode.problem.key.title": "API 키가 없거나 맞지 않습니다.",
++  "multicode.problem.key.hint": "설정에서 키를 다시 넣어 주세요.",
++  "multicode.problem.model.title": "선택한 모델을 쓸 수 없습니다.",
++  "multicode.problem.model.hint": "입력창 아래에서 다른 모델을 고르거나 연결 설정을 확인해 주세요.",
++  "multicode.problem.busy.title": "지금 AI 서버에 요청이 많습니다.",
++  "multicode.problem.busy.hint": "잠시 뒤에 다시 보내 주세요.",
++  "multicode.problem.slow.title": "AI 서버의 답이 너무 늦습니다.",
++  "multicode.problem.slow.hint": "잠시 뒤에 다시 보내 주세요.",
++  "multicode.problem.server.title": "AI 서버에 문제가 생겼습니다.",
++  "multicode.problem.server.hint": "다시 보내도 같으면 담당자에게 알려 주세요.",
++  "multicode.problem.quota.title": "AI 사용 한도를 모두 썼습니다.",
++  "multicode.problem.quota.hint": "담당자에게 문의해 주세요.",
++  "multicode.problem.other.title": "오류가 나서 답을 받지 못했습니다.",
++  "multicode.problem.other.hint": "다시 보내도 같으면 아래 내용을 담당자에게 알려 주세요.",
++  "multicode.problem.settings": "연결 설정 열기",
++  "multicode.connect.notice": "AI 모델이 아직 연결되지 않았습니다. API 키를 넣으면 바로 쓸 수 있습니다.",
+   "multicode.card.hwp.title": "한글 공문·보고서",
+   "multicode.card.hwp.description": "요지 → .hwpx 초안",
+   "multicode.card.summarize.title": "문서 요약",
+diff --git a/packages/app/src/session/composer/region.tsx b/packages/app/src/session/composer/region.tsx
+index 24042be9..de5df2c4 100644
+--- a/packages/app/src/session/composer/region.tsx
++++ b/packages/app/src/session/composer/region.tsx
+@@ -15,6 +15,7 @@ import { setCursorPosition } from "@/composer/editor/dom"
+ import { promptLength } from "@/composer/prompt-parts"
+ import { useCommand } from "@/shell/commands/command"
+ import { useLanguage } from "@/runtime/i18n/language"
++import { useProblemHelp } from "@/providers/connect/problem"
+ import { useData, useServer } from "@/runtime/server/current"
+ import { useServerSDK } from "@/runtime/server/client"
+ import { showToast } from "@/shell/notifications/toast"
+@@ -79,6 +80,7 @@ export function createActiveSessionRegion(input: {
+   const navigate = useNavigate()
+   const platform = usePlatform()
+   const prompt = useComposerState()
++  const explainProblem = useProblemHelp()
+   const state = createSessionRequestModel()
+   const controls = createComposerControls({ sessionID: () => input.session.identity.params.id })
+   let promptRef: HTMLDivElement | undefined
+@@ -424,6 +426,7 @@ export function createActiveSessionRegion(input: {
+           fork: forkMessage,
+           pending: pendingSteer,
+           chooseModel: () => command.trigger("model.choose"),
++          explainProblem,
+           openAttachment,
+         }),
+     },
+diff --git a/packages/app/src/session/composer/timeline-actions.ts b/packages/app/src/session/composer/timeline-actions.ts
+index 5c2dae61..721bb2b8 100644
+--- a/packages/app/src/session/composer/timeline-actions.ts
++++ b/packages/app/src/session/composer/timeline-actions.ts
+@@ -17,7 +17,9 @@ export type TimelinePendingActions = Omit<PendingActions, "status"> & {
+ /** A timeline's message actions. A child session's timeline only opens attachments. */
+ export function createTimelineActions(
+   view: TimelineActionsView,
+-  actions: Required<Pick<SessionUserActions, "revert" | "fork" | "chooseModel" | "openAttachment">> & {
++  actions: Required<
++    Pick<SessionUserActions, "revert" | "fork" | "chooseModel" | "explainProblem" | "openAttachment">
++  > & {
+     pending: TimelinePendingActions
+   },
+ ): SessionUserActions {
+@@ -44,6 +46,7 @@ export function createTimelineActions(
+     get chooseModel() {
+       return view.isChild() ? undefined : actions.chooseModel
+     },
++    explainProblem: actions.explainProblem,
+     openAttachment: actions.openAttachment,
+   }
+ }
+diff --git a/packages/session-ui/src/actions.ts b/packages/session-ui/src/actions.ts
+index 162ce0bc..a10e4a98 100644
+--- a/packages/session-ui/src/actions.ts
++++ b/packages/session-ui/src/actions.ts
+@@ -1,4 +1,5 @@
+ import type { PromptAttachment } from "@opencode/client/promise"
++import type { ProviderProblem } from "./timeline/provider-problem"
+ 
+ export type SessionUserComment =
+   | {
+@@ -35,10 +36,19 @@ export type SessionUserAttachmentReference = {
+   mentions?: ReadonlyArray<{ start: number; end: number; text: string }>
+ }
+ 
++/** MoruDesk: a model call's failure in the reader's own language, and the button that leads to the fix if they can make it. */
++export type SessionProblemHelp = {
++  title: string
++  hint: string
++  action?: { label: string; run: () => void }
++}
++
+ export type SessionUserActions = {
+   openAttachment?: (file: PromptAttachment) => void
+   /** Opens the model picker, which a budget notice offers when a budget pauses the model in use. */
+   chooseModel?: () => void
++  /** Says what a failed model call means; without it the error's own text shows alone. */
++  explainProblem?: (problem: ProviderProblem) => SessionProblemHelp
+   revert?: (input: { sessionID: string; messageID: string }) => Promise<void> | void
+   /** Starts a new session with the history before this message and its prompt in the composer. */
+   fork?: (input: { sessionID: string; messageID: string }) => Promise<void> | void
+diff --git a/packages/session-ui/src/components/session-error.tsx b/packages/session-ui/src/components/session-error.tsx
+index 9037a82e..f37abc25 100644
+--- a/packages/session-ui/src/components/session-error.tsx
++++ b/packages/session-ui/src/components/session-error.tsx
+@@ -1,6 +1,8 @@
+ import { createMemo, Show } from "solid-js"
+ import { Card } from "@opencode/ui/card"
+ import { Icon } from "@opencode/ui/icon"
++import { Button } from "@opencode/ui/button"
++import type { SessionProblemHelp } from "../actions"
+ import { LinkedText } from "./linked-text"
+ 
+ export function SessionErrorMessage(props: { message: string; links?: boolean }) {
+@@ -27,13 +29,44 @@ export function SessionErrorMessage(props: { message: string; links?: boolean })
+   )
+ }
+ 
+-export function SessionError(props: { message: string }) {
++/** MoruDesk: the button that leads to the fix, under the error it belongs to. */
++export function SessionProblemAction(props: { help?: SessionProblemHelp }) {
++  return (
++    <Show when={props.help?.action}>
++      {(action) => (
++        <div class="pt-2 pb-1">
++          <Button
++            type="button"
++            variant="neutral"
++            size="small"
++            data-action="session-problem-fix"
++            onClick={() => action().run()}
++          >
++            {action().label}
++          </Button>
++        </div>
++      )}
++    </Show>
++  )
++}
++
++export function SessionError(props: { message: string; help?: SessionProblemHelp }) {
+   return (
+     <Card variant="error" class="error-card" data-kind="session-error-card">
+       <div class="flex w-full min-w-0 items-start gap-2">
+         <Icon name="outline-hexagonal-warning" class="shrink-0 text-v2-state-fg-danger" />
+         <div class="min-w-0">
+-          <SessionErrorMessage message={props.message} links />
++          <Show when={props.help} fallback={<SessionErrorMessage message={props.message} links />}>
++            {(help) => (
++              <>
++                <strong class="font-[530]">{help().title}</strong> {help().hint}
++                <div class="mt-1 text-[12px] text-v2-text-text-faint">
++                  <LinkedText text={props.message} />
++                </div>
++              </>
++            )}
++          </Show>
++          <SessionProblemAction help={props.help} />
+         </div>
+       </div>
+     </Card>
+diff --git a/packages/session-ui/src/components/session-retry.tsx b/packages/session-ui/src/components/session-retry.tsx
+index 399e7c6b..2779f122 100644
+--- a/packages/session-ui/src/components/session-retry.tsx
++++ b/packages/session-ui/src/components/session-retry.tsx
+@@ -5,9 +5,10 @@ import { Card } from "@opencode/ui/card"
+ import { Icon } from "@opencode/ui/icon"
+ import { TextShimmer } from "@opencode/ui/text-shimmer"
+ import { Tooltip } from "@opencode/ui/tooltip"
+-import { SessionErrorMessage } from "./session-error"
++import type { SessionProblemHelp } from "../actions"
++import { SessionErrorMessage, SessionProblemAction } from "./session-error"
+ 
+-export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
++export function SessionRetry(props: { status: SessionStatus; show?: boolean; help?: SessionProblemHelp }) {
+   const i18n = useI18n()
+ 
+   const retry = createMemo(() => {
+@@ -72,8 +73,18 @@ export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
+                 value={retry()?.message ?? ""}
+                 placement="top"
+               >
+-                <div data-slot="session-turn-retry-message" class="cursor-help truncate">
+-                  <SessionErrorMessage message={message()} />
++                <div
++                  data-slot="session-turn-retry-message"
++                  class="cursor-help truncate"
++                  style={props.help ? { "white-space": "normal" } : undefined}
++                >
++                  <Show when={props.help} fallback={<SessionErrorMessage message={message()} />}>
++                    {(help) => (
++                      <>
++                        <strong class="font-[530]">{help().title}</strong> {help().hint}
++                      </>
++                    )}
++                  </Show>
+                 </div>
+               </Tooltip>
+               <Show when={info()}>
+@@ -83,6 +94,7 @@ export function SessionRetry(props: { status: SessionStatus; show?: boolean }) {
+                   </div>
+                 )}
+               </Show>
++              <SessionProblemAction help={props.help} />
+             </div>
+           </div>
+         </Card>
+diff --git a/packages/session-ui/src/timeline-next/errors.ts b/packages/session-ui/src/timeline-next/errors.ts
+index e1516ca1..edbad496 100644
+--- a/packages/session-ui/src/timeline-next/errors.ts
++++ b/packages/session-ui/src/timeline-next/errors.ts
+@@ -1,5 +1,6 @@
+ import type { SessionMessageAssistant } from "@opencode/client/promise"
+ import { Effect, Option, Schema } from "effect"
++import { problemOf } from "../timeline/provider-problem"
+ import type { TurnErrorInfo } from "../timeline/turn-phase-machine"
+ 
+ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
+@@ -25,6 +26,7 @@ export function errorInfo(message: Parameters<typeof usageLimit>[0]): TurnErrorI
+     text: unwrapErrorMessage(message.error?.message ?? ""),
+     ...usageLimit(message),
+     ...budgetLimit(message),
++    ...problemOf(message.error),
+   }
+ }
+ 
+diff --git a/packages/session-ui/src/timeline-next/projection.ts b/packages/session-ui/src/timeline-next/projection.ts
+index f462434a..6d407578 100644
+--- a/packages/session-ui/src/timeline-next/projection.ts
++++ b/packages/session-ui/src/timeline-next/projection.ts
+@@ -34,6 +34,7 @@ import {
+   type PlaceFactOf,
+ } from "../timeline/place"
+ import { placeFacts } from "../timeline/projection"
++import { problemOf } from "../timeline/provider-problem"
+ import {
+   executeFlattenedSignature,
+   flattenExecuteParts,
+@@ -684,6 +685,7 @@ function turnRows(
+           attempt: view.retry.attempt,
+           message: view.retry.message,
+           next: view.retry.next,
++          ...(view.retry.problem ? { problem: view.retry.problem } : {}),
+         }),
+       )
+ 
+@@ -771,7 +773,12 @@ function stepEvent(
+         ? { ref: { messageID: message.id, partID: last.id }, placement }
+         : undefined,
+     retry: message.retry
+-      ? { attempt: message.retry.attempt, message: message.retry.error.message, next: message.retry.at }
++      ? {
++          attempt: message.retry.attempt,
++          message: message.retry.error.message,
++          next: message.retry.at,
++          ...problemOf(message.retry.error),
++        }
+       : undefined,
+     error: !message.error
+       ? undefined
+diff --git a/packages/session-ui/src/timeline-next/row.tsx b/packages/session-ui/src/timeline-next/row.tsx
+index 2ae10973..e66d130b 100644
+--- a/packages/session-ui/src/timeline-next/row.tsx
++++ b/packages/session-ui/src/timeline-next/row.tsx
+@@ -43,6 +43,7 @@ import {
+ } from "../tools/tool-renderer"
+ import { SessionRetry } from "../components/session-retry"
+ import { SessionError } from "../components/session-error"
++import type { ProviderProblem } from "../timeline/provider-problem"
+ import type { TimelineDetail } from "../timeline/detail"
+ import { changesAfter, scriptOutputLayout } from "../timeline/script-output"
+ import { TimelineRow, type PartRef } from "../timeline/timeline-row"
+@@ -1252,6 +1253,9 @@ export function createNextTimelineRowRenderer(input: {
+     )
+   }
+ 
++  const explain = (problem: ProviderProblem | undefined) =>
++    problem ? input.actions?.explainProblem?.(problem) : undefined
++
+   const render = (row: Accessor<TimelineRow.TimelineRow>, onSizeChange?: () => void) => {
+     if (Predicate.isTagged(row(), "TurnGap")) return <TurnGap messageID={row().userMessageID} gap={gap(row())} />
+ 
+@@ -1536,6 +1540,7 @@ export function createNextTimelineRowRenderer(input: {
+             <SessionRetry
+               status={{ type: "retry", attempt: current().attempt, message: current().message, next: current().next }}
+               show={input.projection.activeMessageID() === current().userMessageID}
++              help={explain(current().problem)}
+             />
+           </div>
+         </Frame>
+@@ -1612,7 +1617,7 @@ export function createNextTimelineRowRenderer(input: {
+     return (
+       <Frame row={current()}>
+         <div data-slot="session-turn-message-container" class={`w-full ${padding()}`}>
+-          <Switch fallback={<SessionError message={current().text} />}>
++          <Switch fallback={<SessionError message={current().text} help={explain(current().problem)} />}>
+             <Match when={budgetLimit()}>
+               {(notice) => (
+                 <div
+diff --git a/packages/session-ui/src/timeline/projection.ts b/packages/session-ui/src/timeline/projection.ts
+index caf254e0..af980136 100644
+--- a/packages/session-ui/src/timeline/projection.ts
++++ b/packages/session-ui/src/timeline/projection.ts
+@@ -14,6 +14,7 @@ import { turnCommentary } from "./commentary"
+ import { TimelineRow, type PartGroup, type PartRef, type TimelineRowMap } from "./timeline-row"
+ import { timelineNoticeRequired, type TimelineDetail } from "./detail"
+ import { placeFactOf, type PlaceFact } from "./facts"
++import { problemOf } from "./provider-problem"
+ import {
+   placeContent,
+   placeNotice,
+@@ -623,6 +624,7 @@ export namespace Timeline {
+             attempt: view.retry.attempt,
+             message: view.retry.message,
+             next: view.retry.next,
++            ...(view.retry.problem ? { problem: view.retry.problem } : {}),
+           }),
+         )
+ 
+@@ -763,7 +765,12 @@ function stepEvent(
+         ? { ref: { messageID: message.id, partID: last.id }, placement }
+         : undefined,
+     retry: message.retry
+-      ? { attempt: message.retry.attempt, message: message.retry.error.message, next: message.retry.at }
++      ? {
++          attempt: message.retry.attempt,
++          message: message.retry.error.message,
++          next: message.retry.at,
++          ...problemOf(message.retry.error),
++        }
+       : undefined,
+     error: !message.error
+       ? undefined
+@@ -778,6 +785,7 @@ function errorInfo(message: Parameters<typeof usageLimit>[0]): TurnErrorInfo {
+     text: unwrapErrorMessage(message.error?.message ?? ""),
+     ...usageLimit(message),
+     ...budgetLimit(message),
++    ...problemOf(message.error),
+   }
+ }
+ 
+diff --git a/packages/session-ui/src/timeline/provider-problem.test.ts b/packages/session-ui/src/timeline/provider-problem.test.ts
+new file mode 100644
+index 00000000..8750dd5d
+--- /dev/null
++++ b/packages/session-ui/src/timeline/provider-problem.test.ts
+@@ -0,0 +1,18 @@
++import { expect, test } from "bun:test"
++import { providerProblem } from "./provider-problem"
++
++test("names the problems a person can act on", () => {
++  expect(providerProblem({ type: "provider.transport", message: "ECONNREFUSED: Unable to connect." })).toBe(
++    "unreachable",
++  )
++  expect(providerProblem({ type: "provider.auth", message: "Authentication Error, No api key passed in." })).toBe("key")
++  expect(providerProblem({ type: "provider.no-route", message: "Model unavailable" })).toBe("model")
++  expect(providerProblem({ type: "unknown", message: "boom" })).toBe("other")
++})
++
++test("leaves alone what already has its own words", () => {
++  expect(providerProblem(undefined)).toBeUndefined()
++  expect(providerProblem({ type: "provider.free-limit", message: "Free usage limit reached." })).toBeUndefined()
++  expect(providerProblem({ type: "provider.content-filter", message: "Blocked" })).toBeUndefined()
++  expect(providerProblem({ type: "provider.internal", message: "모델이 빈 답을 보냈습니다." })).toBeUndefined()
++})
+diff --git a/packages/session-ui/src/timeline/provider-problem.ts b/packages/session-ui/src/timeline/provider-problem.ts
+new file mode 100644
+index 00000000..8d291b1f
+--- /dev/null
++++ b/packages/session-ui/src/timeline/provider-problem.ts
+@@ -0,0 +1,28 @@
++// MoruDesk: what a model call's failure means to the person at the PC. The app says it in their language and offers the
++// settings for the ones they can fix there; the original text stays below for whoever has to look into it.
++export type ProviderProblem = "unreachable" | "key" | "model" | "busy" | "slow" | "server" | "quota" | "other"
++
++const KINDS: Readonly<Record<string, ProviderProblem>> = {
++  "provider.transport": "unreachable",
++  "provider.auth": "key",
++  "provider.no-route": "model",
++  "provider.rate-limit": "busy",
++  "provider.timeout": "slow",
++  "provider.internal": "server",
++  "provider.quota": "quota",
++}
++
++/** The problem an error tells of, or undefined when its own text should show alone. */
++export function providerProblem(error: { type: string; message: string } | undefined): ProviderProblem | undefined {
++  // A limit or a filter has its own notice, and a message already in Korean needs no other.
++  if (!error || /[가-힣]/.test(error.message)) return undefined
++
++  return KINDS[error.type] ?? (error.type === "unknown" || error.type === "provider.unknown" ? "other" : undefined)
++}
++
++/** Optional, so a failure with no plain words of its own keeps its shape. */
++export function problemOf(error: Parameters<typeof providerProblem>[0]) {
++  const problem = providerProblem(error)
++
++  return problem ? { problem } : {}
++}
+diff --git a/packages/session-ui/src/timeline/rows-current.test.ts b/packages/session-ui/src/timeline/rows-current.test.ts
+index 02ce2c91..7aaaa794 100644
+--- a/packages/session-ui/src/timeline/rows-current.test.ts
++++ b/packages/session-ui/src/timeline/rows-current.test.ts
+@@ -1224,7 +1224,12 @@ describe("current session timeline rows", () => {
+     {
+       name: "default",
+       grouped: false,
+-      groups: [["context", "read", "grep"], ["part", "agent_1"], ["part", "agent_2"], ["context", "glob", "read_2"]],
++      groups: [
++        ["context", "read", "grep"],
++        ["part", "agent_1"],
++        ["part", "agent_2"],
++        ["context", "glob", "read_2"],
++      ],
+     },
+     { name: "opted in", grouped: true, groups: [["context", "read", "grep", "agent_1", "agent_2", "glob", "read_2"]] },
+   ])("gives each subagent its own row unless subagent grouping is enabled ($name)", (input) => {
+@@ -1575,7 +1580,11 @@ describe("current session timeline rows", () => {
+     const preStepRows = Timeline.constructSessionMessageRows(preStep, true, { type: "idle" }).rows
+     expect(preStepRows.map((row) => row._tag)).toEqual(["UserMessage", "Error", "Notice"])
+     expect(preStepRows[1]).toEqual(
+-      new TimelineRow.Error({ userMessageID: "msg_user", text: "Model unavailable: opencode/gpt-5.2" }),
++      new TimelineRow.Error({
++        userMessageID: "msg_user",
++        text: "Model unavailable: opencode/gpt-5.2",
++        problem: "model",
++      }),
+     )
+ 
+     const betweenSteps = [
+@@ -1727,7 +1736,7 @@ describe("current session timeline rows", () => {
+       }),
+     )
+     expect(Timeline.constructSessionMessageRows(quota, true, { type: "idle" }).rows.at(-1)).toEqual(
+-      new TimelineRow.Error({ userMessageID: "msg_user", text: "Credit limit exceeded." }),
++      new TimelineRow.Error({ userMessageID: "msg_user", text: "Credit limit exceeded.", problem: "quota" }),
+     )
+   })
+ 
+diff --git a/packages/session-ui/src/timeline/session-timeline-row.tsx b/packages/session-ui/src/timeline/session-timeline-row.tsx
+index 6029c6cb..81958350 100644
+--- a/packages/session-ui/src/timeline/session-timeline-row.tsx
++++ b/packages/session-ui/src/timeline/session-timeline-row.tsx
+@@ -59,6 +59,7 @@ import {
+ import { GenericTool } from "../components/basic-tool"
+ import { SessionRetry } from "../components/session-retry"
+ import { SessionError } from "../components/session-error"
++import type { ProviderProblem } from "./provider-problem"
+ import type { TimelineDetail } from "./detail"
+ import { scriptFileFact, type FileFact } from "./facts"
+ import { scriptOutputLayout } from "./script-output"
+@@ -1175,6 +1176,9 @@ export function createSessionTimelineRowRenderer(input: {
+     )
+   }
+ 
++  const explain = (problem: ProviderProblem | undefined) =>
++    problem ? input.actions?.explainProblem?.(problem) : undefined
++
+   const render = (row: Accessor<TimelineRow.TimelineRow>, onSizeChange?: () => void) => {
+     if (Predicate.isTagged(row(), "TurnGap")) return <TurnGap messageID={row().userMessageID} />
+ 
+@@ -1419,6 +1423,7 @@ export function createSessionTimelineRowRenderer(input: {
+             <SessionRetry
+               status={{ type: "retry", attempt: current().attempt, message: current().message, next: current().next }}
+               show={input.projection.activeMessageID() === current().userMessageID}
++              help={explain(current().problem)}
+             />
+           </div>
+         </Frame>
+@@ -1495,7 +1500,7 @@ export function createSessionTimelineRowRenderer(input: {
+     return (
+       <Frame row={current()}>
+         <div data-slot="session-turn-message-container" class={`w-full ${padding()}`}>
+-          <Switch fallback={<SessionError message={current().text} />}>
++          <Switch fallback={<SessionError message={current().text} help={explain(current().problem)} />}>
+             <Match when={budgetLimit()}>
+               {(notice) => (
+                 <div
+diff --git a/packages/session-ui/src/timeline/timeline-row.ts b/packages/session-ui/src/timeline/timeline-row.ts
+index 2b4e4256..bced66b8 100644
+--- a/packages/session-ui/src/timeline/timeline-row.ts
++++ b/packages/session-ui/src/timeline/timeline-row.ts
+@@ -1,5 +1,6 @@
+ import { Data, Match, Predicate } from "effect"
+ import { isScriptFilePartID } from "./facts"
++import type { ProviderProblem } from "./provider-problem"
+ 
+ export type PartRef = {
+   messageID: string
+@@ -78,6 +79,7 @@ export namespace TimelineRow {
+     text: string
+     kind?: "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
+     resetAt?: number
++    problem?: ProviderProblem
+   }> {}
+ 
+   /** The active turn waits to retry its step: `attempt` counts tries, `next` is when the next one starts. */
+@@ -86,6 +88,7 @@ export namespace TimelineRow {
+     attempt: number
+     message: string
+     next: number
++    problem?: ProviderProblem
+   }> {}
+ 
+   /** A compaction the server has admitted but not started. */
+@@ -179,12 +182,14 @@ export namespace TimelineRow {
+       Predicate.isTagged(other, "Error") &&
+       other.text === row.text &&
+       other.kind === row.kind &&
+-      other.resetAt === row.resetAt,
++      other.resetAt === row.resetAt &&
++      other.problem === row.problem,
+     Retry: (row) => (other: TimelineRow) =>
+       Predicate.isTagged(other, "Retry") &&
+       other.attempt === row.attempt &&
+       other.message === row.message &&
+-      other.next === row.next,
++      other.next === row.next &&
++      other.problem === row.problem,
+     CompactionQueued: (row) => (other: TimelineRow) =>
+       Predicate.isTagged(other, "CompactionQueued") && other.inboxID === row.inboxID,
+     TurnDiff: (row) => (other: TimelineRow) =>
+@@ -246,12 +251,13 @@ export type TimelineRowMap = {
+     spacing?: "tool" | "content"
+   }
+   Thinking: { userMessageID: string; ref: PartRef; before?: readonly PartRef[] }
+-  Retry: { userMessageID: string; attempt: number; message: string; next: number }
++  Retry: { userMessageID: string; attempt: number; message: string; next: number; problem?: ProviderProblem }
+   Error: {
+     userMessageID: string
+     text: string
+     kind?: "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
+     resetAt?: number
++    problem?: ProviderProblem
+   }
+   CompactionQueued: { userMessageID: string; inboxID: string }
+   TurnDiff: { userMessageID: string; messageID: string; from: string; files: readonly string[] }
+diff --git a/packages/session-ui/src/timeline/turn-phase-machine.test.ts b/packages/session-ui/src/timeline/turn-phase-machine.test.ts
+index d5167b9c..657fbde8 100644
+--- a/packages/session-ui/src/timeline/turn-phase-machine.test.ts
++++ b/packages/session-ui/src/timeline/turn-phase-machine.test.ts
+@@ -85,7 +85,7 @@ describe("turn phase", () => {
+     expect(viewTurnPhase(between).live).toBe(true)
+     expect(interrupted).toBe(INTERRUPTED_TURN_PHASE)
+     expect(viewTurnPhase(interrupted)).toMatchObject({ live: false, hideCopy: false, settled: true })
+-    expect(idle).toEqual({ status: "failed", error: { text: "Session failed" } })
++    expect(idle).toEqual({ status: "failed", error: { text: "Session failed", problem: "other" } })
+     expect(viewTurnPhase(idle).streamingReasoningRef).toBeUndefined()
+   })
+ 
+diff --git a/packages/session-ui/src/timeline/turn-phase-machine.ts b/packages/session-ui/src/timeline/turn-phase-machine.ts
+index 1de7f47b..49c33350 100644
+--- a/packages/session-ui/src/timeline/turn-phase-machine.ts
++++ b/packages/session-ui/src/timeline/turn-phase-machine.ts
+@@ -1,3 +1,4 @@
++import type { ProviderProblem } from "./provider-problem"
+ import type { PartRef } from "./timeline-row"
+ 
+ export type TurnLimitKind = "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
+@@ -6,6 +7,7 @@ export type TurnErrorInfo = {
+   readonly text: string
+   readonly kind?: TurnLimitKind
+   readonly resetAt?: number
++  readonly problem?: ProviderProblem
+ }
+ 
+ export type TurnThinkingPlacement = "separate" | "grouped" | "hidden"
+@@ -19,7 +21,13 @@ export type TurnPhase =
+   | { readonly status: "idle" }
+   | { readonly status: "working" }
+   | { readonly status: "thinking"; readonly ref: PartRef; readonly placement: "separate" | "grouped" }
+-  | { readonly status: "retrying"; readonly attempt: number; readonly message: string; readonly next: number }
++  | {
++      readonly status: "retrying"
++      readonly attempt: number
++      readonly message: string
++      readonly next: number
++      readonly problem?: ProviderProblem
++    }
+   | { readonly status: "failed"; readonly error: TurnErrorInfo }
+   | { readonly status: "interrupted" }
+ 
+@@ -32,7 +40,12 @@ export type TurnPhaseEvent =
+       readonly session: "idle" | "busy" | "retry"
+       readonly completed: boolean
+       readonly reasoning?: { readonly ref: PartRef; readonly placement: TurnThinkingPlacement }
+-      readonly retry?: { readonly attempt: number; readonly message: string; readonly next: number }
++      readonly retry?: {
++        readonly attempt: number
++        readonly message: string
++        readonly next: number
++        readonly problem?: ProviderProblem
++      }
+       readonly error?: { readonly interrupted: true } | { readonly interrupted: false; readonly info: TurnErrorInfo }
+     }
+   | { readonly type: "idle.failed"; readonly error: TurnErrorInfo }

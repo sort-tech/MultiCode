@@ -10,6 +10,7 @@
 - 파일을 만들어 달라고 하면 답에 내용만 보여 주지 말고 write 도구로 실제로 저장한다. 새 파일을 만드는 것은 확인을 받지 않아도 된다. 저장한 뒤 그 파일이 있는지 확인하고 경로를 알려준다.
 - 원본 파일은 직접 고치지 말고, 고친 버전을 `generated/` 에 새 이름으로 저장한다.
 - 워드·엑셀·파워포인트·PDF 작업은 해당 스킬(office-docx, office-xlsx, office-pptx, pdf)을, 한글(.hwp, .hwpx) 작업은 office-hwp 스킬을, CSV·큰 데이터 분석은 data-analysis 스킬(간단한 집계와 차트는 아래 틀)대로 한다.
+- 두 문서(한글·워드·PDF·엑셀)의 바뀐 점을 찾을 때는 직접 읽어 비교하지 말고 `mc-python -m mc_compare "예전 문서" "새 문서"` 를 실행해 나온 신·구 대조표로 답한다. 파일로는 끝에 `--save generated/신구대조표.docx`.
 - 파이썬은 `python` 대신 항상 `mc-python` 으로 실행한다. (MoruDesk 가 설치한 휴대용 파이썬. 필요한 라이브러리가 모두 들어 있다)
 - 숫자 계산·집계는 머릿속으로 하지 말고 코드를 실행해서 얻는다.
 - 이미지나 영상을 만들어 달라고 하면 media MCP 의 generate_image / generate_video 도구를 쓴다. output_dir 에는 작업 폴더 절대 경로를 넣는다.

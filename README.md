@@ -71,7 +71,10 @@ Outside the office network, double-click `connect.cmd`. The steps below happen o
 ## Built-in features
 | Kind | Name | What it does |
 |---|---|---|
-| Command | `/summarize` | Summarizes a file, web page or text |
+| Command | `/hwp` | Writes Hangul documents and reports (.hwpx) |
+| Command | `/summarize` | Summarizes a file (Hangul included) or pasted text |
+| Command | `/polish` | Polishes wording in an official tone, drafts replies |
+| Command | `/compare` | Compares two documents and lists what changed, old against new |
 | Command | `/translate` | Korean ↔ English translation |
 | Command | `/email` | Drafts a work email |
 | Command | `/minutes` | Meeting notes → minutes as a Word file |

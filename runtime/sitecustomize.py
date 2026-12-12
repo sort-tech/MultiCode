@@ -1,6 +1,7 @@
 # mc-python 이 켜질 때 파이썬이 스스로 읽는 파일 (build-python.sh 가 Lib/site-packages 에 넣는다).
 # 모델이 지침을 빼먹고 pandas·matplotlib 를 그냥 써도 한글이 깨지거나 합계가 조용히 틀리지 않게 한다.
 #  - 그래프: 어떤 글꼴을 고르든 한글은 들어 있는 Pretendard 로 그린다.
+#  - 그래프 저장: fig.savefig·plt.savefig 도 mc.save_chart 와 같은 검사를 거친다.
 #  - import mc_data 가 경로 설정 없이 된다 (data-analysis 스킬 폴더).
 #  - 스크립트가 직접 부른 read_csv·read_excel·read_html 결과에 글자로 된 숫자, 소계·합계 행, 안 읽은 시트가 있으면
 #    stderr 로 알린다. 글자인 금액이 이어 붙은 표("551,00040,000")는 엑셀·CSV 로 저장하지 못하게 한다. 값은 바꾸지 않는다. 그냥 두면 오류로 끝날 때만(CP949 CSV, 확장자만 .xls 인 파일) 대신 읽어 준다.
@@ -59,6 +60,39 @@ def _patch_fonts(fm):
         return paths
 
     fm.FontManager._find_fonts_by_props = with_korean
+
+
+# ---------------------------------------------------------------- 그래프 저장
+
+def _patch_figure(module):
+    """스크립트가 mc.save_chart 대신 fig.savefig·plt.savefig 를 불러도 같은 검사를 한다 (틀린 그래프는 막고 1e7 표기는 고친다)."""
+    import functools
+
+    save = module.Figure.savefig
+
+    @functools.wraps(save)
+    def savefig(self, *args, **kw):
+        caller = sys._getframe(1)
+        if caller.f_globals.get("__name__") == "matplotlib.pyplot":
+            caller = caller.f_back
+        if caller.f_globals.get("__name__") == "__main__":
+            try:
+                import mc_data as mc
+                check = mc._check_chart
+            except Exception:
+                check = None
+            try:
+                if check:
+                    check(self)
+                    kw.setdefault("bbox_inches", "tight")   # 눈금 글자가 길어지거나 기울면 정해 둔 여백에서 잘린다
+            except ValueError as error:
+                if "값이" in str(error):
+                    raise
+            except Exception:
+                pass
+        return save(self, *args, **kw)
+
+    module.Figure.savefig = savefig
 
 
 # ---------------------------------------------------------------- 표 읽기
@@ -216,7 +250,7 @@ def _patch_openpyxl(openpyxl):
 
 # ---------------------------------------------------------------- 불러올 때 끼워 넣기
 
-_PATCHES = {"matplotlib.font_manager": _patch_fonts, "pandas": _patch_pandas, "openpyxl": _patch_openpyxl}
+_PATCHES = {"matplotlib.font_manager": _patch_fonts, "matplotlib.figure": _patch_figure, "pandas": _patch_pandas, "openpyxl": _patch_openpyxl}
 
 
 class _Finder:
